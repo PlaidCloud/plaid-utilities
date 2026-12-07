@@ -463,6 +463,15 @@ def compile_import_cast(element, compiler, **kw):
     elif dtype == 'time':
         return compiler.process(func.to_timestamp(col, 'HH24:MI:SS'), **kw)
     elif dtype == 'interval':
+        if compiler.dialect.name == 'databricks':
+            # Spark's ::interval is its legacy CalendarInterval, which reads '01:30:00' as NULL. A day-time cell is
+            # Databricks' 'D HH:MM:SS', a bare 'HH:MM:SS', or Python's / pandas' '1 day, 2:00:00' / '-1 days +22:30:00'
+            # (whole days, floored, then a time); try_cast leaves a bad cell NULL, as for every other dtype.
+            cell = compiler.process(col, **kw)
+            days = f"make_dt_interval(try_cast(regexp_extract({cell}, '^(-?[0-9]+) days?,? ', 1) AS INT), 0, 0, 0)"
+            time = f"try_cast(regexp_extract({cell}, ' days?,? (.+)$', 1) AS INTERVAL HOUR TO SECOND)"
+            return (f'coalesce(try_cast({cell} AS INTERVAL DAY TO SECOND), try_cast({cell} AS INTERVAL HOUR TO SECOND), '
+                    f'{days} + {time})')
         return compiler.process(col, **kw) + '::interval'
     elif dtype == 'boolean':
         return compiler.process(col, **kw) + '::boolean'
