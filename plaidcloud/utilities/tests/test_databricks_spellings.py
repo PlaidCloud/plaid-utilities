@@ -85,6 +85,16 @@ def test_cast_is_try_cast_so_a_malformed_cell_is_null_not_a_failed_step():
     assert sql == 'try_cast(x AS INT)'
 
 
+def test_an_interval_cell_reads_in_each_text_form_and_a_bad_one_is_null():
+    sql = str(sf.import_cast(column('x'), 'interval', '', False).compile(
+        dialect=DatabricksDialect(), compile_kwargs={'literal_binds': True}))
+    assert sql == (
+        'coalesce(try_cast(x AS INTERVAL DAY TO SECOND), try_cast(x AS INTERVAL HOUR TO SECOND), '
+        "make_dt_interval(try_cast(regexp_extract(x, '^(-?[0-9]+) days?,? ', 1) AS INT), 0, 0, 0) + "
+        "try_cast(regexp_extract(x, ' days?,? (.+)$', 1) AS INTERVAL HOUR TO SECOND))"
+    )
+
+
 def test_a_date_diff_unit_spark_has_no_name_for_refuses():
     with pytest.raises(sqlalchemy.exc.CompileError):
         databricks("func.date_diff('fortnight', get_column(table, 'D2'), get_column(table, 'D'))")
