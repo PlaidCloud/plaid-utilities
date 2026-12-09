@@ -103,6 +103,10 @@ class TestMissingTable(unittest.TestCase):
         with self.assertRaisesRegex(LookupError, 'no_such_table'):
             panel_data.table('no_such_table', conn=conn)
         conn.get_table.assert_not_called()
+
+    def test_existing_table_is_opened_without_create(self):
+        t, conn = make_table()
+        conn.get_table.assert_called_once_with('t', create_on_missing=False)
         conn.rpc.analyze.table.create.assert_not_called()
 
 

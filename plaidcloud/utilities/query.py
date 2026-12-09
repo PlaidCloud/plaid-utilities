@@ -803,8 +803,8 @@ class Connection:
     def get_dimension(self, dimension_name):
         return self.dims.get_dimension(name=dimension_name, replace=False).hierarchy_table()
 
-    def get_table(self, table_name):
-        return Table(self, table_name)
+    def get_table(self, table_name, create_on_missing=True):
+        return Table(self, table_name, create_on_missing=create_on_missing)
 
     def _load_udf_params(self) -> "UDFParams | None":
         if not isinstance(self.rpc.step_id, str):

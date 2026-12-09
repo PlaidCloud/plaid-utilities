@@ -35,7 +35,7 @@ def table(name, project=None, conn=None):
     from plaidcloud.utilities.query import _get_table_id
     if _get_table_id(conn.rpc, conn.project_id, name, raise_if_not_found=False)[0] is None:
         raise LookupError(f'Table {name!r} does not exist in the project')
-    return Table(conn, conn.get_table(name))
+    return Table(conn, conn.get_table(name, create_on_missing=False))
 
 
 class Table:
