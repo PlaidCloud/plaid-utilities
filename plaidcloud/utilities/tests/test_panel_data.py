@@ -14,6 +14,7 @@ def make_table(conn=None, **filters):
                           sqlalchemy.Column('id', sqlalchemy.Integer), sqlalchemy.Column('amount', sqlalchemy.Integer))
     conn = conn or MagicMock()
     conn.get_table.return_value = sa
+    conn.rpc.analyze.table.search_by_name.return_value = [{'id': 'table1', 'paths': ['/']}]
     conn.execute.return_value = [{'n': 7}]
     with patch.dict('os.environ', {panel_data.PROJECT_ENV: 'p'}):
         return panel_data.table('t', conn=conn).filter(**filters), conn
@@ -95,10 +96,21 @@ class TestCountAndAggregate(unittest.TestCase):
         self.assertIn('LIMIT 1000', s)
 
 
+class TestMissingTable(unittest.TestCase):
+    def test_missing_table_raises_and_creates_nothing(self):
+        conn = MagicMock()
+        conn.rpc.analyze.table.search_by_name.return_value = []
+        with self.assertRaisesRegex(LookupError, 'no_such_table'):
+            panel_data.table('no_such_table', conn=conn)
+        conn.get_table.assert_not_called()
+        conn.rpc.analyze.table.create.assert_not_called()
+
+
 class TestProject(unittest.TestCase):
     def _connect(self, env, **kwargs):
         with patch.dict('os.environ', env, clear=True), \
                 patch('plaidcloud.utilities.connect.PlaidConnection') as pc:
+            pc.return_value.rpc.analyze.table.search_by_name.return_value = [{'id': 'table1', 'paths': ['/']}]
             panel_data.table('t', **kwargs)
         return pc
 
