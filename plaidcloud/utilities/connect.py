@@ -94,8 +94,8 @@ class PlaidConnection(Connect, Connection):
         if isinstance(self._workflow_id, str) and self._workflow_id != '':
             self._logger.debug('Workflow ID: {0}'.format(self.workflow_id))
 
-    def get_table(self, table_name):
-        return Table(self, table_name)
+    def get_table(self, table_name, create_on_missing=True):
+        return Table(self, table_name, create_on_missing=create_on_missing)
 
     def get_workbook(self, xl_path):
         xl_path = self.path(xl_path)

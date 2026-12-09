@@ -20,7 +20,9 @@ _AGGREGATES = {'sum': sqlalchemy.func.sum, 'count': sqlalchemy.func.count, 'avg'
 
 
 def table(name, project=None, conn=None):
-    """A query handle on table `name`. `project` (id, name or path) overrides ``PLAID_PANEL_PROJECT_ID``."""
+    """A query handle on table `name`. `project` (id, name or path) overrides ``PLAID_PANEL_PROJECT_ID``.
+
+    Raises LookupError for a missing table; a read never creates one."""
     if conn is None:
         from plaidcloud.utilities.connect import PlaidConnection
         project = project or os.environ.get(PROJECT_ENV)
@@ -30,7 +32,10 @@ def table(name, project=None, conn=None):
                 'Pass table(name, project=...) to name one.', PROJECT_ENV,
             )
         conn = PlaidConnection(project_id=project) if project else PlaidConnection()
-    return Table(conn, conn.get_table(name))
+    from plaidcloud.utilities.query import _get_table_id
+    if _get_table_id(conn.rpc, conn.project_id, name, raise_if_not_found=False)[0] is None:
+        raise LookupError(f'Table {name!r} does not exist in the project')
+    return Table(conn, conn.get_table(name, create_on_missing=False))
 
 
 class Table:
