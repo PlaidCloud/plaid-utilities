@@ -1564,26 +1564,26 @@ class safe_ltrim(GenericFunction):
     name = 'ltrim'
 
 @compiles(safe_ltrim)
-def compile_safe_ltrim(element, compiler, **kw):
+def compile_safe_ltrim(element: safe_ltrim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"ltrim({compiler.process(text)}, {compiled_args})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"ltrim({compiler.process(text, **kw)}, {compiled_args})"
 
-    return f"ltrim({compiler.process(text)})"
+    return f"ltrim({compiler.process(text, **kw)})"
 
 @compiles(safe_ltrim, 'databend')
-def compile_safe_ltrim_databend(element, compiler, **kw):
+def compile_safe_ltrim_databend(element: safe_ltrim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"TRIM(LEADING {compiled_args} FROM {compiler.process(text)})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"TRIM(LEADING {compiled_args} FROM {compiler.process(text, **kw)})"
 
-    return f"TRIM(LEADING ' ' FROM {compiler.process(text)})"
+    return f"TRIM(LEADING ' ' FROM {compiler.process(text, **kw)})"
 
 
 #: StarRocks' 2-arg LTRIM/RTRIM/TRIM(str, chars) strips a CHARACTER SET —
@@ -1638,27 +1638,27 @@ class safe_rtrim(GenericFunction):
     name = 'rtrim'
 
 @compiles(safe_rtrim)
-def compile_safe_rtrim(element, compiler, **kw):
+def compile_safe_rtrim(element: safe_rtrim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"rtrim({compiler.process(text)}, {compiled_args})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"rtrim({compiler.process(text, **kw)}, {compiled_args})"
 
-    return f"rtrim({compiler.process(text)})"
+    return f"rtrim({compiler.process(text, **kw)})"
 
 
 @compiles(safe_rtrim, 'databend')
-def compile_safe_rtrim(element, compiler, **kw):
+def compile_safe_rtrim_databend(element: safe_rtrim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"TRIM(TRAILING {compiled_args} FROM {compiler.process(text)})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"TRIM(TRAILING {compiled_args} FROM {compiler.process(text, **kw)})"
 
-    return f"TRIM(TRAILING ' ' FROM {compiler.process(text)})"
+    return f"TRIM(TRAILING ' ' FROM {compiler.process(text, **kw)})"
 
 
 @compiles(safe_rtrim, 'starrocks')
@@ -1670,27 +1670,27 @@ class safe_trim(GenericFunction):
     name = 'trim'
 
 @compiles(safe_trim)
-def compile_safe_trim(element, compiler, **kw):
+def compile_safe_trim(element: safe_trim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"trim({compiler.process(text)}, {compiled_args})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"trim({compiler.process(text, **kw)}, {compiled_args})"
 
-    return f"trim({compiler.process(text)})"
+    return f"trim({compiler.process(text, **kw)})"
 
 
 @compiles(safe_trim, 'databend')
-def compile_safe_trim(element, compiler, **kw):
+def compile_safe_trim_databend(element: safe_trim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"TRIM(BOTH {compiled_args} FROM {compiler.process(text)})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"TRIM(BOTH {compiled_args} FROM {compiler.process(text, **kw)})"
 
-    return f"TRIM({compiler.process(text)})"
+    return f"TRIM({compiler.process(text, **kw)})"
 
 
 @compiles(safe_trim, 'starrocks')

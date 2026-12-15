@@ -2253,6 +2253,22 @@ class TestTrimFamilySnowflake(SnowflakeTest):
         self.assertEqual('trim(CAST(%(trim_2)s AS TEXT), %(trim_1)s)', str(compiled))
 
 
+class TestTrimFamilyLiteralBinds(unittest.TestCase):
+    """View DDL compiles with literal_binds, so the trim family has to pass it on to the text and the characters."""
+
+    def test_every_argument_renders_inline(self):
+        for dialect_name in ('greenplum', 'databend', 'starrocks', 'snowflake', 'databricks'):
+            dialect = sqlalchemy.create_engine(f'{dialect_name}://127.0.0.1/').dialect
+            for trim in ('ltrim', 'rtrim', 'trim'):
+                for chars in ((), ('0',)):
+                    with self.subTest(dialect=dialect_name, trim=trim, chars=chars):
+                        expr = getattr(sqlalchemy.func, trim)(sqlalchemy.literal('00x00'), *chars)
+                        sql = str(expr.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
+                        self.assertIn("'00x00'", sql)
+                        self.assertNotIn('%(', sql)
+                        self.assertNotIn(':`', sql)
+
+
 class TestStrposSnowflake(SnowflakeTest):
     def test_strpos_becomes_charindex(self):
         expr = sqlalchemy.func.strpos('haystack', 'needle')
