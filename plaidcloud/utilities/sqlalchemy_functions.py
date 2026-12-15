@@ -1013,18 +1013,22 @@ def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], 
     """`text` as a number string, or NULL when it holds neither a digit nor a point.
 
     The number is the first one in scientific notation, else every digit and point once the rest is stripped. Its
-    sign comes from the start of the trimmed text, and a sign anywhere else is ignored:
-    - a `+` or `-` with nothing but spaces and symbols before the first digit or point is kept: `-$1,234.50` gives
-      `-1234.50` and `+1,234` gives `+1234`, but `-ABC123` gives `123`;
+    sign is read from the trimmed text as a whole, in one of three shapes, and a sign anywhere else is ignored:
+    - a `+` or `-` with only spaces and symbols before it and before the first digit or point: `-$1,234.50` and
+      `$-1,234.50` give `-1234.50` and `+1,234` gives `+1234`, but `-ABC123` gives `123` and `USD -5` gives `5`;
+    - a `-` ending a value that has no other sign, no letter and no bracket, as SAP exports a negative: `1,234.50-`
+      gives `-1234.50`, but `12-34-` gives `1234`;
     - one pair of brackets around a number, with no letter inside but an exponent's E, is a minus, since that is how
       accounting data writes a negative: `(1,234.50)` gives `-1234.50` and `(-999)` gives `-999`, but `(5) (6)`
       gives `56` and `(note 2)` gives `2`.
 
     Each reference to the trimmed text is another regex per row, and a nested numericize multiplies them, so one
-    anchored pattern reads both kinds of sign. It puts `(`, `-` and `.` in bracket expressions rather than behind a
-    backslash, which a POSIX bracket expression (Snowflake) reads as itself. concat() joins sign and number rather
-    than `||`, whose Databend rendering drops literal_binds; Postgres' concat() skips a NULL where the others return
-    one, and nullif() turns its '' back into NULL.
+    anchored pattern reads all three shapes, and the sign is the first bracket or sign mark in its match. No text
+    matches two of the shapes, so engines that take the longest match and engines that take the first alternative
+    agree. The patterns put `(`, `-` and `.` in bracket expressions rather than behind a backslash, which a POSIX
+    bracket expression (Snowflake) reads as itself. concat() joins sign and number rather than `||`, whose Databend
+    rendering drops literal_binds; Postgres' concat() skips a NULL where the others return one, and nullif() turns
+    its '' back into NULL.
 
     Args:
         text: the value to read.
@@ -1032,11 +1036,14 @@ def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], 
         replace_every: the arguments after the replacement that make the dialect's regexp_replace replace every match.
     """
     trimmed = func.trim(func.cast(text, sqlalchemy.Text))
+    sign_span = first_match(trimmed, '|'.join((
+        '^[(][^()A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]$',
+        '^[^0-9A-Za-z()+-]*[-+][^0-9A-Za-z]*[0-9.]',
+        '^[^A-Za-z()+-]*[0-9][^A-Za-z()+-]*-$',
+    )))
     sign = sqlalchemy.case(
         {'(': '-', '-': '-', '+': '+'},
-        value=func.substr(
-            first_match(trimmed, '^[(][^()A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]$|^[-+][^0-9A-Za-z]*[0-9.]'), 1, 1
-        ),
+        value=func.substr(func.regexp_replace(sign_span, '[^(+-]', '', *replace_every), 1, 1),
         else_='',
     )
     unsigned = func.coalesce(
