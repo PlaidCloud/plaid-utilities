@@ -1012,14 +1012,18 @@ class sql_numericize(GenericFunction):
 def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], *replace_every: str | int) -> ColumnElement:
     """`text` as a number string, or NULL when it holds neither a digit nor a point.
 
-    The first number in scientific notation wins, then a number led by a sign, then every digit and point once
-    everything else is stripped. The text is trimmed first, so a sign or bracket behind spaces still counts.
+    The number is the first one in scientific notation, else every digit and point once the rest is stripped. Its
+    sign comes from the start of the trimmed text, and a sign anywhere else is ignored:
+    - a `+` or `-` with nothing but spaces and symbols before the first digit or point is kept: `-$1,234.50` gives
+      `-1234.50` and `+1,234` gives `+1234`, but `-ABC123` gives `123`;
+    - one pair of brackets around the whole value, with a digit inside, is a minus, since that is how accounting
+      data writes a negative: `(1,234.50)` gives `-1234.50` and `(-999)` gives `-999`, but `(5) (6)` gives `56`.
 
-    A value wrapped in brackets is negative: that is how accounting data writes one, so `(1,234.50)` gives
-    `-1234.50`. A sign inside the brackets is dropped, so `(-999)` gives `-999` as well.
-
-    The minus is added with concat() rather than `||`, whose Databend rendering drops literal_binds. Postgres' concat()
-    skips a NULL rather than returning one, so brackets around no digit at all are left to the unbracketed reading.
+    Each reference to the trimmed text is another regex per row, and a nested numericize multiplies them, so one
+    anchored pattern reads both kinds of sign. It puts `(`, `-` and `.` in bracket expressions rather than behind a
+    backslash, which a POSIX bracket expression (Snowflake) reads as itself. concat() joins sign and number rather
+    than `||`, whose Databend rendering drops literal_binds; Postgres' concat() skips a NULL where the others return
+    one, and nullif() turns its '' back into NULL.
 
     Args:
         text: the value to read.
@@ -1027,19 +1031,16 @@ def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], 
         replace_every: the arguments after the replacement that make the dialect's regexp_replace replace every match.
     """
     trimmed = func.trim(func.cast(text, sqlalchemy.Text))
-    digits = func.nullif(func.regexp_replace(trimmed, r'[^0-9\.]+', '', *replace_every), '')
-    bracketed_number = trimmed.like('(%') & trimmed.like('%)') & digits.is_not(None)
-    return sqlalchemy.case(
-        (
-            bracketed_number,
-            func.concat('-', func.coalesce(first_match(trimmed, r'(\d+\.?\d*[Ee][+\-]?\d+)'), digits)),
-        ),
-        else_=func.coalesce(
-            first_match(trimmed, r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))'),
-            first_match(trimmed, r'(^[+\-][0-9\.]+)'),
-            digits,
-        ),
+    sign = sqlalchemy.case(
+        {'(': '-', '-': '-', '+': '+'},
+        value=func.substr(first_match(trimmed, '^[(][^()]*[0-9][^()]*[)]$|^[-+][^0-9A-Za-z]*[0-9.]'), 1, 1),
+        else_='',
     )
+    unsigned = func.coalesce(
+        first_match(trimmed, r'(\d+\.?\d*[Ee][+\-]?\d+)'),
+        func.regexp_replace(trimmed, r'[^0-9\.]+', '', *replace_every),
+    )
+    return func.nullif(func.concat(sign, unsigned), '')
 
 
 @compiles(sql_numericize)

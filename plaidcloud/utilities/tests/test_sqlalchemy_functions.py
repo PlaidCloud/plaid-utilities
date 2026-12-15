@@ -2100,26 +2100,65 @@ class TestDateDiffSnowflake(SnowflakeTest):
 
 
 class NumericizeContract:
-    """What every dialect's numericize carries: a bracketed number read as negative, and otherwise the scientific,
-    signed and stripped readings in that order."""
+    """What every dialect's numericize carries: a sign read from the start of the text, where one pair of brackets
+    around the whole value is a minus, in front of the first number in scientific notation or else every digit and
+    point."""
 
     first_match = 'regexp_substr'
+    sign_cases = ('WHEN %(param_1)s THEN %(param_2)s WHEN %(param_3)s THEN %(param_4)s '
+                  'WHEN %(param_5)s THEN %(param_6)s ELSE %(param_7)s END')
 
     def compile_numericize(self):
         expr = sqlalchemy.func.numericize(sqlalchemy.column('t'))
         return expr.compile(dialect=self.eng.dialect, compile_kwargs={"render_postcompile": True})
 
-    def test_a_number_wrapped_in_brackets_is_negative(self):
+    def test_the_sign_is_one_bracket_pair_or_a_leading_sign(self):
         params = self.compile_numericize().params
-        self.assertEqual(('(%', '%)'), (params['trim_1'], params['trim_2']))
-        self.assertEqual('-', params['concat_1'])
-        self.assertEqual(r'(\d+\.?\d*[Ee][+\-]?\d+)', params[f'{self.first_match}_1'])
+        self.assertEqual('^[(][^()]*[0-9][^()]*[)]$|^[-+][^0-9A-Za-z]*[0-9.]', params[f'{self.first_match}_1'])
+        self.assertEqual(['(', '-', '-', '-', '+', '+', ''], [params[f'param_{n}'] for n in range(1, 8)])
 
-    def test_an_unbracketed_value_reads_scientific_then_signed_then_stripped(self):
+    def test_the_number_is_scientific_notation_else_every_digit_and_point(self):
         params = self.compile_numericize().params
-        self.assertEqual(r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))', params[f'{self.first_match}_2'])
-        self.assertEqual(r'(^[+\-][0-9\.]+)', params[f'{self.first_match}_3'])
+        self.assertEqual(r'(\d+\.?\d*[Ee][+\-]?\d+)', params[f'{self.first_match}_2'])
         self.assertEqual(r'[^0-9\.]+', params['regexp_replace_1'])
+
+    def test_literal_binds_reach_a_literal_argument(self):
+        """View DDL compiles with literal_binds, which the trim under numericize, and the concat() that adds the
+        sign, have to pass on."""
+        expr = sqlalchemy.func.numericize(sqlalchemy.literal('(1,234.50)'))
+        sql = str(expr.compile(dialect=self.eng.dialect, compile_kwargs={"literal_binds": True}))
+        self.assertEqual(3, sql.count("'(1,234.50)'"))
+        self.assertNotIn('%(', sql)
+        self.assertNotIn(':`', sql)
+
+
+class TestNumericizeReadings(BaseTest):
+    """numericize's patterns are the same on every dialect, and plain enough that Python's re reads them as the
+    warehouses do, so the readings are checked value by value against the patterns the compiler emits. The SQL
+    around them is pinned per dialect below."""
+
+    def read(self, text: str) -> str | None:
+        params = sqlalchemy.func.numericize(sqlalchemy.column('t')).compile(dialect=self.eng.dialect).params
+        trimmed = text.strip(' ')
+        lead = re.search(params['substring_1'], trimmed)
+        sign = {'(': '-', '-': '-', '+': '+'}.get(lead.group(0)[0] if lead else '', '')
+        scientific = re.search(params['substring_2'], trimmed)
+        number = scientific.group(0) if scientific else re.sub(params['regexp_replace_1'], '', trimmed)
+        return (sign + number) or None
+
+    def test_readings(self):
+        cases = {
+            '999': '999', '-999': '-999', '+5': '+5', '-.5': '-.5', '-0999': '-0999', '1.5E3': '1.5E3',
+            '-1.5E3': '-1.5E3', '-1,234.50': '-1234.50', '+1,234': '+1234', '-$1,234.50': '-1234.50', '- 5': '-5',
+            '-12abc34': '-1234', '-ABC123': '123', '$-1,234': '1234', 'x-1.5E3': '1.5E3',
+            '(999)': '-999', '  (999)  ': '-999', '(1,234.50)': '-1234.50', '( $1,234.50 )': '-1234.50',
+            '(-999)': '-999', '(1.5E3)': '-1.5E3', '(-1.5E3)': '-1.5E3',
+            '(999': '999', '999)': '999', '(.)': '.', '(...)': '...', '(5) (6)': '56', '(approx) 12 (est)': '12',
+            '()': None, '(abc)': None, 'abc': None, '': None,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(expected, self.read(text))
 
 
 class TestNumericize(NumericizeContract, BaseTest):
@@ -2127,13 +2166,11 @@ class TestNumericize(NumericizeContract, BaseTest):
 
     def test_numericize(self):
         trimmed = 'trim(CAST(CAST(t AS TEXT) AS TEXT))'
-        digits = (f'nullif(regexp_replace({trimmed}, %(regexp_replace_1)s, %(regexp_replace_2)s, '
-                  '%(regexp_replace_3)s), %(nullif_1)s)')
         self.assertEqual(
-            f'CASE WHEN ({trimmed} LIKE %(trim_1)s AND {trimmed} LIKE %(trim_2)s AND {digits} IS NOT NULL) '
-            f'THEN concat(%(concat_1)s, coalesce(SUBSTRING({trimmed} FROM %(substring_1)s), {digits})) '
-            f'ELSE coalesce(SUBSTRING({trimmed} FROM %(substring_2)s), SUBSTRING({trimmed} FROM %(substring_3)s), '
-            f'{digits}) END',
+            f'nullif(concat(CASE substr(SUBSTRING({trimmed} FROM %(substring_1)s), %(substr_1)s, %(substr_2)s) '
+            f'{self.sign_cases}, coalesce(SUBSTRING({trimmed} FROM %(substring_2)s), '
+            f'regexp_replace({trimmed}, %(regexp_replace_1)s, %(regexp_replace_2)s, %(regexp_replace_3)s))), '
+            '%(nullif_1)s)',
             str(self.compile_numericize()))
         self.assertEqual('g', self.compile_numericize().params['regexp_replace_3'])
 
@@ -2141,35 +2178,24 @@ class TestNumericize(NumericizeContract, BaseTest):
 class TestNumericizeDatabend(NumericizeContract, DatabendTest):
     def test_numericize(self):
         trimmed = 'TRIM(CAST(CAST(t AS TEXT) AS TEXT))'
-        digits = (f'nullif(regexp_replace({trimmed}, %(regexp_replace_1)s, %(regexp_replace_2)s, '
-                  '%(regexp_replace_3)s, %(regexp_replace_4)s), %(nullif_1)s)')
         self.assertEqual(
-            f'CASE WHEN ({trimmed} LIKE %(trim_1)s AND {trimmed} LIKE %(trim_2)s AND {digits} IS NOT NULL) '
-            f'THEN concat(%(concat_1)s, coalesce(regexp_substr({trimmed}, %(regexp_substr_1)s), {digits})) '
-            f'ELSE coalesce(regexp_substr({trimmed}, %(regexp_substr_2)s), regexp_substr({trimmed}, %(regexp_substr_3)s), '
-            f'{digits}) END',
+            f'nullif(concat(CASE substr(regexp_substr({trimmed}, %(regexp_substr_1)s), %(substr_1)s, %(substr_2)s) '
+            f'{self.sign_cases}, coalesce(regexp_substr({trimmed}, %(regexp_substr_2)s), '
+            f'regexp_replace({trimmed}, %(regexp_replace_1)s, %(regexp_replace_2)s, %(regexp_replace_3)s, '
+            '%(regexp_replace_4)s))), %(nullif_1)s)',
             str(self.compile_numericize()))
         params = self.compile_numericize().params
         self.assertEqual((1, 0), (params['regexp_replace_3'], params['regexp_replace_4']))
-
-    def test_literal_binds_reach_the_bracket_branch(self):
-        """databend-sqlalchemy renders the || operator through a concat() that drops literal_binds."""
-        expr = sqlalchemy.func.numericize(sqlalchemy.column('t'))
-        sql = str(expr.compile(dialect=self.eng.dialect, compile_kwargs={"literal_binds": True}))
-        self.assertNotIn('%(', sql)
-        self.assertIn("THEN concat('-', ", sql)
 
 
 class TestNumericizeStarrocks(NumericizeContract, StarrocksTest):
     def test_numericize(self):
         trimmed = 'trim(CAST(CAST(t AS STRING) AS STRING))'
-        digits = f'nullif(regexp_replace({trimmed}, %(regexp_replace_1)s, %(regexp_replace_2)s), %(nullif_1)s)'
         self.assertEqual(
-            f'CASE WHEN ({trimmed} LIKE %(trim_1)s AND {trimmed} LIKE %(trim_2)s AND {digits} IS NOT NULL) '
-            f'THEN concat(%(concat_1)s, coalesce(nullif(regexp_extract({trimmed}, %(regexp_substr_1)s, '
-            f'%(regexp_extract_1)s), %(nullif_2)s), {digits})) '
-            f'ELSE coalesce(nullif(regexp_extract({trimmed}, %(regexp_substr_2)s, %(regexp_extract_2)s), %(nullif_3)s), '
-            f'nullif(regexp_extract({trimmed}, %(regexp_substr_3)s, %(regexp_extract_3)s), %(nullif_4)s), {digits}) END',
+            f'nullif(concat(CASE substr(nullif(regexp_extract({trimmed}, %(regexp_substr_1)s, %(regexp_extract_1)s), '
+            f'%(nullif_1)s), %(substr_1)s, %(substr_2)s) {self.sign_cases}, '
+            f'coalesce(nullif(regexp_extract({trimmed}, %(regexp_substr_2)s, %(regexp_extract_2)s), %(nullif_2)s), '
+            f'regexp_replace({trimmed}, %(regexp_replace_1)s, %(regexp_replace_2)s))), %(nullif_3)s)',
             str(self.compile_numericize()))
 
 
@@ -2178,12 +2204,10 @@ class TestNumericizeSnowflake(NumericizeContract, SnowflakeTest):
         """REGEXP_SUBSTR(subject, pattern) is the first whole match or NULL; three-argument REGEXP_REPLACE replaces
         every match (occurrence defaults to 0)."""
         trimmed = 'trim(CAST(CAST(t AS TEXT) AS TEXT))'
-        digits = f'nullif(regexp_replace({trimmed}, %(regexp_replace_1)s, %(regexp_replace_2)s), %(nullif_1)s)'
         self.assertEqual(
-            f'CASE WHEN ({trimmed} LIKE %(trim_1)s AND {trimmed} LIKE %(trim_2)s AND {digits} IS NOT NULL) '
-            f'THEN concat(%(concat_1)s, coalesce(regexp_substr({trimmed}, %(regexp_substr_1)s), {digits})) '
-            f'ELSE coalesce(regexp_substr({trimmed}, %(regexp_substr_2)s), regexp_substr({trimmed}, %(regexp_substr_3)s), '
-            f'{digits}) END',
+            f'nullif(concat(CASE substr(regexp_substr({trimmed}, %(regexp_substr_1)s), %(substr_1)s, %(substr_2)s) '
+            f'{self.sign_cases}, coalesce(regexp_substr({trimmed}, %(regexp_substr_2)s), '
+            f'regexp_replace({trimmed}, %(regexp_replace_1)s, %(regexp_replace_2)s))), %(nullif_1)s)',
             str(self.compile_numericize()))
 
 
@@ -2193,13 +2217,13 @@ class TestNumericizeDatabricks(NumericizeContract, DatabricksTest):
         Postgres default it used to fall through to passed a pattern as substring()'s position, and 'g' as
         regexp_replace's."""
         trimmed = 'trim(try_cast(try_cast(t AS STRING) AS STRING))'
-        digits = rf"nullif(regexp_replace({trimmed}, '[^0-9\\.]+', ''), '')"
         expr = sqlalchemy.func.numericize(sqlalchemy.column('t'))
         self.assertEqual(
-            f"CASE WHEN ({trimmed} LIKE '(%' AND {trimmed} LIKE '%)' AND {digits} IS NOT NULL) "
-            rf"THEN concat('-', coalesce(regexp_substr({trimmed}, '(\\d+\\.?\\d*[Ee][+\\-]?\\d+)'), {digits})) "
-            rf"ELSE coalesce(regexp_substr({trimmed}, '([+\\-]?(\\d+\\.?\\d*[Ee][+\\-]?\\d+))'), "
-            rf"regexp_substr({trimmed}, '(^[+\\-][0-9\\.]+)'), {digits}) END",
+            f"nullif(concat(CASE substr(regexp_substr({trimmed}, "
+            "'^[(][^()]*[0-9][^()]*[)]$|^[-+][^0-9A-Za-z]*[0-9.]'), 1, 1) "
+            "WHEN '(' THEN '-' WHEN '-' THEN '-' WHEN '+' THEN '+' ELSE '' END, "
+            rf"coalesce(regexp_substr({trimmed}, '(\\d+\\.?\\d*[Ee][+\\-]?\\d+)'), "
+            rf"regexp_replace({trimmed}, '[^0-9\\.]+', ''))), '')",
             str(expr.compile(dialect=self.eng.dialect, compile_kwargs={"literal_binds": True})))
 
 
@@ -2694,8 +2718,7 @@ class TestTitlecaseUnspecializedDialect(unittest.TestCase):
     on a rendering that was never checked against it."""
 
     def test_raises_on_a_dialect_without_a_specialization(self):
-        import sqlalchemy
-        import sqlalchemy.exc
+        import sqlalchemy, sqlalchemy.exc
         from sqlalchemy.dialects import postgresql
         with self.assertRaises(sqlalchemy.exc.CompileError):
             str(sqlalchemy.func.titlecase('a b').compile(
