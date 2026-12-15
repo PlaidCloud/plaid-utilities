@@ -5,16 +5,19 @@ import collections
 import functools
 import re
 import warnings
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Any
 
 import sqlalchemy
 from sqlalchemy.exc import SAWarning, CompileError
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.functions import FunctionElement, GenericFunction, ReturnTypeFromArgs, sum, mode as sa_mode
 from sqlalchemy.types import Numeric, Boolean, Double
 from sqlalchemy.sql import operators
-from sqlalchemy.sql.elements import UnaryExpression, WithinGroup
+from sqlalchemy.sql.elements import ColumnElement, UnaryExpression, WithinGroup
 from sqlalchemy.sql.expression import FromClause
 from sqlalchemy.sql import case, func
 
@@ -935,9 +938,12 @@ class sql_metric_multiply(GenericFunction):
     name = 'metric_multiply'
 
 @compiles(sql_metric_multiply)
-def compile_sql_metric_multiply(element, compiler, **kw):
+def compile_sql_metric_multiply(element: sql_metric_multiply, compiler: SQLCompiler, **kw: Any) -> str:
     """
     Turn common number formatting into a number. use metric abbreviations, remove stuff like $, etc.
+
+    The unit is matched with a whole LIKE pattern: endswith() renders `'%' || unit`, whose Databend rendering drops
+    literal_binds.
     """
     number_abbreviations = {
         'D': 10,  #deka
@@ -968,7 +974,7 @@ def compile_sql_metric_multiply(element, compiler, **kw):
         )
 
     exp = sqlalchemy.case(*[
-        (exp.endswith(abrev), apply_multiplier(exp, number_abbreviations[abrev]))
+        (exp.like(f'%{abrev}'), apply_multiplier(exp, number_abbreviations[abrev]))
         for abrev in number_abbreviations
     ], else_=exp)
 
@@ -1002,104 +1008,73 @@ class sql_numericize(GenericFunction):
     name = 'numericize'
     inherit_cache = False
 
+
+def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], *replace_every: str | int) -> ColumnElement:
+    """`text` as a number string, or NULL when it holds neither a digit nor a point.
+
+    The number is the first one in scientific notation, else every digit and point once the rest is stripped. Its
+    sign is read from the trimmed text as a whole, in one of three shapes, and a sign anywhere else is ignored:
+    - a `+` or `-` with only spaces and symbols before it and before the first digit or point: `-$1,234.50` and
+      `$-1,234.50` give `-1234.50` and `+1,234` gives `+1234`, but `-ABC123` gives `123` and `USD -5` gives `5`;
+    - a `-` ending a value that has no other sign, no letter and no bracket, as SAP exports a negative: `1,234.50-`
+      gives `-1234.50`, but `12-34-` gives `1234`;
+    - one pair of brackets around a number, with no letter inside but an exponent's E, is a minus, since that is how
+      accounting data writes a negative: `(1,234.50)` gives `-1234.50` and `(-999)` gives `-999`, but `(5) (6)`
+      gives `56` and `(note 2)` gives `2`.
+
+    Each reference to the trimmed text is another regex per row, and a nested numericize multiplies them, so one
+    anchored pattern reads all three shapes, and the sign is the first bracket or sign mark in its match. No text
+    matches two of the shapes, so engines that take the longest match and engines that take the first alternative
+    agree. The patterns put `(`, `-` and `.` in bracket expressions rather than behind a backslash, which a POSIX
+    bracket expression (Snowflake) reads as itself. concat() joins sign and number rather than `||`, whose Databend
+    rendering drops literal_binds; Postgres' concat() skips a NULL where the others return one, and nullif() turns
+    its '' back into NULL.
+
+    Args:
+        text: the value to read.
+        first_match: the dialect's first match of a pattern in a string, NULL when there is none.
+        replace_every: the arguments after the replacement that make the dialect's regexp_replace replace every match.
+    """
+    trimmed = func.trim(func.cast(text, sqlalchemy.Text))
+    sign_span = first_match(trimmed, '|'.join((
+        '^[(][^()A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]$',
+        '^[^0-9A-Za-z()+-]*[-+][^0-9A-Za-z]*[0-9.]',
+        '^[^A-Za-z()+-]*[0-9][^A-Za-z()+-]*-$',
+    )))
+    sign = sqlalchemy.case(
+        {'(': '-', '-': '-', '+': '+'},
+        value=func.substr(func.regexp_replace(sign_span, '[^(+-]', '', *replace_every), 1, 1),
+        else_='',
+    )
+    unsigned = func.coalesce(
+        first_match(trimmed, r'(\d+\.?\d*[Ee][+\-]?\d+)'),
+        func.regexp_replace(trimmed, r'[^0-9\.]+', '', *replace_every),
+    )
+    return func.nullif(func.concat(sign, unsigned), '')
+
+
 @compiles(sql_numericize)
-def compile_sql_numericize(element, compiler, **kw):
-    """
-    Turn common number formatting into a number. use metric abbreviations, remove stuff like $, etc.
-    """
-    arg, = list(element.clauses)
-
-    def sql_only_numeric(text):
-        # Returns substring of numeric values only (-, ., numbers, scientific notation)
-        cast_text = func.cast(text, sqlalchemy.Text)
-        trim_text = func.trim(cast_text)  # trim so that when we check for a sign at the beginning, we ignore spaces
-        return func.coalesce(
-            func.substring(trim_text, r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))'),  # check for valid scientific notation
-            func.substring(trim_text, r'(^[+\-][0-9\.]+)'),  # check for a number prefixed with a sign
-            func.nullif(
-                func.regexp_replace(trim_text, r'[^0-9\.]+', '', 'g'),  # remove all the non-numeric characters
-                ''
-            )
-        )
-
-    return compiler.process(sql_only_numeric(arg), **kw)
+def compile_sql_numericize(element: sql_numericize, compiler: SQLCompiler, **kw: Any) -> str:
+    """Postgres: SUBSTRING(text FROM pattern) is the first match, and regexp_replace needs 'g' to replace them all."""
+    text, = list(element.clauses)
+    return compiler.process(_numericize(text, func.substring, 'g'), **kw)
 
 
 @compiles(sql_numericize, 'databend')
-def compile_sql_numericize_databend(element, compiler, **kw):
-    """
-    Turn common number formatting into a number. use metric abbreviations, remove stuff like $, etc.
-    """
-    arg, = list(element.clauses)
+def compile_sql_numericize_databend(element: sql_numericize, compiler: SQLCompiler, **kw: Any) -> str:
+    """Databend: regexp_replace from position 1 replaces every match when its occurrence is 0."""
+    text, = list(element.clauses)
+    return compiler.process(_numericize(text, func.regexp_substr, 1, 0), **kw)
 
-    def sql_only_numeric(text):
-        # Returns substring of numeric values only (-, ., numbers, scientific notation)
-        cast_text = func.cast(text, sqlalchemy.Text)
-        trim_text = func.trim(cast_text)  # trim so that when we check for a sign at the beginning, we ignore spaces
-        return func.coalesce(
-            func.regexp_substr(trim_text, r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))'),  # check for valid scientific notation
-            func.regexp_substr(trim_text, r'(^[+\-][0-9\.]+)'),  # check for a number prefixed with a sign
-            func.nullif(
-                func.regexp_replace(trim_text, r'[^0-9\.]+', '', 1, 0),  # remove all the non-numeric characters
-                ''
-            )
-        )
 
-    return compiler.process(sql_only_numeric(arg), **kw)
+@compiles(sql_numericize, 'starrocks', 'snowflake', 'databricks')
+def compile_sql_numericize_three_argument_replace(element: sql_numericize, compiler: SQLCompiler, **kw: Any) -> str:
+    """regexp_replace with three arguments replaces every match on these warehouses, and none reads the default's 'g'
+    flag: StarRocks has no fourth argument, and Snowflake and Spark take a position there. StarRocks spells
+    regexp_substr through regexp_extract (see compile_regexp_substr_starrocks)."""
+    text, = list(element.clauses)
+    return compiler.process(_numericize(text, func.regexp_substr), **kw)
 
-@compiles(sql_numericize, 'starrocks')
-def compile_sql_numericize_starrocks(element, compiler, **kw):
-    """
-    Turn common number formatting into a number. use metric abbreviations, remove stuff like $, etc.
-    """
-    arg, = list(element.clauses)
-
-    def sql_only_numeric(text):
-        # Returns substring of numeric values only (-, ., numbers, scientific notation)
-        cast_text = func.cast(text, sqlalchemy.Text)
-        trim_text = func.trim(cast_text)  # trim so that when we check for a sign at the beginning, we ignore spaces
-        return func.coalesce(
-            func.nullif(
-                func.regexp_extract(trim_text, r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))', 0),  # check for valid scientific notation
-                '',
-            ),
-            func.nullif(
-                func.regexp_extract(trim_text, r'(^[+\-][0-9\.]+)', 0),  # check for a number prefixed with a sign
-                '',
-            ),
-            func.nullif(
-                func.regexp_replace(trim_text, r'[^0-9\.]+', ''),  # remove all the non-numeric characters
-                ''
-            )
-        )
-
-    return compiler.process(sql_only_numeric(arg), **kw)
-
-@compiles(sql_numericize, 'snowflake')
-def compile_sql_numericize_snowflake(element, compiler, **kw):
-    """
-    Turn common number formatting into a number. use metric abbreviations, remove stuff like $, etc.
-    """
-    # Snowflake: REGEXP_SUBSTR(subject, pattern) returns the first whole match
-    # (NULL when none); 3-arg REGEXP_REPLACE replaces all occurrences
-    # (occurrence defaults to 0) — a Postgres-style 'g' 4th argument would
-    # error as an invalid <position>.
-    arg, = list(element.clauses)
-
-    def sql_only_numeric(text):
-        # Returns substring of numeric values only (-, ., numbers, scientific notation)
-        cast_text = func.cast(text, sqlalchemy.Text)
-        trim_text = func.trim(cast_text)  # trim so that when we check for a sign at the beginning, we ignore spaces
-        return func.coalesce(
-            func.regexp_substr(trim_text, r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))'),  # check for valid scientific notation
-            func.regexp_substr(trim_text, r'(^[+\-][0-9\.]+)'),  # check for a number prefixed with a sign
-            func.nullif(
-                func.regexp_replace(trim_text, r'[^0-9\.]+', ''),  # remove all the non-numeric characters
-                ''
-            )
-        )
-
-    return compiler.process(sql_only_numeric(arg), **kw)
 
 class sql_integerize_round(GenericFunction):
     name = 'integerize_round'
@@ -1134,6 +1109,14 @@ def compile_sql_integerize_truncate(element, compiler, **kw):
     arg, = list(element.clauses)
 
     return compiler.process(func.cast(func.trunc(_squash_to_numeric(arg)), sqlalchemy.Integer), **kw)
+
+
+@compiles(sql_integerize_truncate, 'databricks')
+def compile_sql_integerize_truncate_databricks(element: sql_integerize_truncate, compiler: SQLCompiler, **kw: Any) -> str:
+    """Spark's trunc() takes a date and a unit, and its DECIMAL to INT cast already truncates toward zero."""
+    arg, = list(element.clauses)
+
+    return compiler.process(func.cast(_squash_to_numeric(arg), sqlalchemy.Integer), **kw)
 
 
 @compiles(sql_integerize_truncate, 'databend')
@@ -1326,7 +1309,7 @@ def compile_sql_normalize_whitespace(element, compiler, **kw):
     )
 
 @compiles(sql_normalize_whitespace, 'databend')
-def compile_sql_normalize_whitespace(element, compiler, **kw):
+def compile_sql_normalize_whitespace_databend(element: sql_normalize_whitespace, compiler: SQLCompiler, **kw: Any) -> str:
     field, *args = list(element.clauses)
     field = func.cast(field, sqlalchemy.Text)
 
@@ -1603,26 +1586,26 @@ class safe_ltrim(GenericFunction):
     name = 'ltrim'
 
 @compiles(safe_ltrim)
-def compile_safe_ltrim(element, compiler, **kw):
+def compile_safe_ltrim(element: safe_ltrim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"ltrim({compiler.process(text)}, {compiled_args})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"ltrim({compiler.process(text, **kw)}, {compiled_args})"
 
-    return f"ltrim({compiler.process(text)})"
+    return f"ltrim({compiler.process(text, **kw)})"
 
 @compiles(safe_ltrim, 'databend')
-def compile_safe_ltrim_databend(element, compiler, **kw):
+def compile_safe_ltrim_databend(element: safe_ltrim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"TRIM(LEADING {compiled_args} FROM {compiler.process(text)})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"TRIM(LEADING {compiled_args} FROM {compiler.process(text, **kw)})"
 
-    return f"TRIM(LEADING ' ' FROM {compiler.process(text)})"
+    return f"TRIM(LEADING ' ' FROM {compiler.process(text, **kw)})"
 
 
 #: StarRocks' 2-arg LTRIM/RTRIM/TRIM(str, chars) strips a CHARACTER SET —
@@ -1677,27 +1660,27 @@ class safe_rtrim(GenericFunction):
     name = 'rtrim'
 
 @compiles(safe_rtrim)
-def compile_safe_rtrim(element, compiler, **kw):
+def compile_safe_rtrim(element: safe_rtrim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"rtrim({compiler.process(text)}, {compiled_args})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"rtrim({compiler.process(text, **kw)}, {compiled_args})"
 
-    return f"rtrim({compiler.process(text)})"
+    return f"rtrim({compiler.process(text, **kw)})"
 
 
 @compiles(safe_rtrim, 'databend')
-def compile_safe_rtrim(element, compiler, **kw):
+def compile_safe_rtrim_databend(element: safe_rtrim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"TRIM(TRAILING {compiled_args} FROM {compiler.process(text)})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"TRIM(TRAILING {compiled_args} FROM {compiler.process(text, **kw)})"
 
-    return f"TRIM(TRAILING ' ' FROM {compiler.process(text)})"
+    return f"TRIM(TRAILING ' ' FROM {compiler.process(text, **kw)})"
 
 
 @compiles(safe_rtrim, 'starrocks')
@@ -1709,27 +1692,27 @@ class safe_trim(GenericFunction):
     name = 'trim'
 
 @compiles(safe_trim)
-def compile_safe_trim(element, compiler, **kw):
+def compile_safe_trim(element: safe_trim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"trim({compiler.process(text)}, {compiled_args})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"trim({compiler.process(text, **kw)}, {compiled_args})"
 
-    return f"trim({compiler.process(text)})"
+    return f"trim({compiler.process(text, **kw)})"
 
 
 @compiles(safe_trim, 'databend')
-def compile_safe_trim(element, compiler, **kw):
+def compile_safe_trim_databend(element: safe_trim, compiler: SQLCompiler, **kw: Any) -> str:
     text, *args = list(element.clauses)
     text = func.cast(text, sqlalchemy.Text)
 
     if args and (len(args) > 1 or args[0].value != ''):
-        compiled_args = ', '.join([compiler.process(arg) for arg in args])
-        return f"TRIM(BOTH {compiled_args} FROM {compiler.process(text)})"
+        compiled_args = ', '.join([compiler.process(arg, **kw) for arg in args])
+        return f"TRIM(BOTH {compiled_args} FROM {compiler.process(text, **kw)})"
 
-    return f"TRIM({compiler.process(text)})"
+    return f"TRIM({compiler.process(text, **kw)})"
 
 
 @compiles(safe_trim, 'starrocks')
@@ -3769,7 +3752,7 @@ def compile_text_databricks(element, compiler, **kw):
     return 'STRING'
 
 
-@compiles(modulo, 'databricks')
+@compiles(modulo, 'databricks')  # noqa: F821 -- the renames loop above defines it through globals()
 def compile_modulo_databricks(element, compiler, **kw):
     # A zero divisor is an error under ANSI; StarRocks and DuckDB answer NULL.
     dividend, divisor = (compiler.process(c, **kw) for c in element.clauses)
