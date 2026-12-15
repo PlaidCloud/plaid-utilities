@@ -1309,7 +1309,7 @@ def compile_sql_normalize_whitespace(element, compiler, **kw):
     )
 
 @compiles(sql_normalize_whitespace, 'databend')
-def compile_sql_normalize_whitespace(element, compiler, **kw):
+def compile_sql_normalize_whitespace_databend(element: sql_normalize_whitespace, compiler: SQLCompiler, **kw: Any) -> str:
     field, *args = list(element.clauses)
     field = func.cast(field, sqlalchemy.Text)
 
@@ -3752,7 +3752,7 @@ def compile_text_databricks(element, compiler, **kw):
     return 'STRING'
 
 
-@compiles(modulo, 'databricks')
+@compiles(modulo, 'databricks')  # noqa: F821 -- the renames loop above defines it through globals()
 def compile_modulo_databricks(element, compiler, **kw):
     # A zero divisor is an error under ANSI; StarRocks and DuckDB answer NULL.
     dividend, divisor = (compiler.process(c, **kw) for c in element.clauses)
