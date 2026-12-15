@@ -2471,6 +2471,15 @@ class TestMetricMultiplySnowflake(SnowflakeTest):
             expr.compile(dialect=self.eng.dialect, compile_kwargs={"render_postcompile": True})
 
 
+class TestMetricMultiplyDatabend(DatabendTest):
+    def test_literal_binds_reach_the_unit_patterns(self):
+        """databend-sqlalchemy renders endswith()'s `'%' || unit` through a concat() that drops literal_binds."""
+        expr = sqlalchemy.func.metric_multiply(sqlalchemy.column('t'))
+        sql = str(expr.compile(dialect=self.eng.dialect, compile_kwargs={"literal_binds": True}))
+        self.assertNotIn('%(', sql)
+        self.assertIn("LIKE '%%K'", sql)
+
+
 class TestSnowflakeDefaultOk(unittest.TestCase):
     """The parity harness keys known-gap skips on snowflake-variant absence;
     _SNOWFLAKE_DEFAULT_OK is the explicit per-function confirmation that the

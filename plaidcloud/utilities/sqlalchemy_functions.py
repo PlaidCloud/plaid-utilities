@@ -938,9 +938,12 @@ class sql_metric_multiply(GenericFunction):
     name = 'metric_multiply'
 
 @compiles(sql_metric_multiply)
-def compile_sql_metric_multiply(element, compiler, **kw):
+def compile_sql_metric_multiply(element: sql_metric_multiply, compiler: SQLCompiler, **kw: Any) -> str:
     """
     Turn common number formatting into a number. use metric abbreviations, remove stuff like $, etc.
+
+    The unit is matched with a whole LIKE pattern: endswith() renders `'%' || unit`, whose Databend rendering drops
+    literal_binds.
     """
     number_abbreviations = {
         'D': 10,  #deka
@@ -971,7 +974,7 @@ def compile_sql_metric_multiply(element, compiler, **kw):
         )
 
     exp = sqlalchemy.case(*[
-        (exp.endswith(abrev), apply_multiplier(exp, number_abbreviations[abrev]))
+        (exp.like(f'%{abrev}'), apply_multiplier(exp, number_abbreviations[abrev]))
         for abrev in number_abbreviations
     ], else_=exp)
 
