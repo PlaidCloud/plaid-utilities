@@ -5,16 +5,19 @@ import collections
 import functools
 import re
 import warnings
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Any
 
 import sqlalchemy
 from sqlalchemy.exc import SAWarning, CompileError
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.functions import FunctionElement, GenericFunction, ReturnTypeFromArgs, sum, mode as sa_mode
 from sqlalchemy.types import Numeric, Boolean, Double
 from sqlalchemy.sql import operators
-from sqlalchemy.sql.elements import UnaryExpression, WithinGroup
+from sqlalchemy.sql.elements import ColumnElement, UnaryExpression, WithinGroup
 from sqlalchemy.sql.expression import FromClause
 from sqlalchemy.sql import case, func
 
@@ -1002,104 +1005,62 @@ class sql_numericize(GenericFunction):
     name = 'numericize'
     inherit_cache = False
 
+
+def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], *replace_every: str | int) -> ColumnElement:
+    """`text` as a number string, or NULL when it holds neither a digit nor a point.
+
+    The first number in scientific notation wins, then a number led by a sign, then every digit and point once
+    everything else is stripped. The text is trimmed first, so a sign or bracket behind spaces still counts.
+
+    A value wrapped in brackets is negative: that is how accounting data writes one, so `(1,234.50)` gives
+    `-1234.50`. A sign inside the brackets is dropped, so `(-999)` gives `-999` as well.
+
+    The minus is added with concat() rather than `||`, whose Databend rendering drops literal_binds. Postgres' concat()
+    skips a NULL rather than returning one, so brackets around no digit at all are left to the unbracketed reading.
+
+    Args:
+        text: the value to read.
+        first_match: the dialect's first match of a pattern in a string, NULL when there is none.
+        replace_every: the arguments after the replacement that make the dialect's regexp_replace replace every match.
+    """
+    trimmed = func.trim(func.cast(text, sqlalchemy.Text))
+    digits = func.nullif(func.regexp_replace(trimmed, r'[^0-9\.]+', '', *replace_every), '')
+    bracketed_number = trimmed.like('(%') & trimmed.like('%)') & digits.is_not(None)
+    return sqlalchemy.case(
+        (
+            bracketed_number,
+            func.concat('-', func.coalesce(first_match(trimmed, r'(\d+\.?\d*[Ee][+\-]?\d+)'), digits)),
+        ),
+        else_=func.coalesce(
+            first_match(trimmed, r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))'),
+            first_match(trimmed, r'(^[+\-][0-9\.]+)'),
+            digits,
+        ),
+    )
+
+
 @compiles(sql_numericize)
-def compile_sql_numericize(element, compiler, **kw):
-    """
-    Turn common number formatting into a number. use metric abbreviations, remove stuff like $, etc.
-    """
-    arg, = list(element.clauses)
-
-    def sql_only_numeric(text):
-        # Returns substring of numeric values only (-, ., numbers, scientific notation)
-        cast_text = func.cast(text, sqlalchemy.Text)
-        trim_text = func.trim(cast_text)  # trim so that when we check for a sign at the beginning, we ignore spaces
-        return func.coalesce(
-            func.substring(trim_text, r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))'),  # check for valid scientific notation
-            func.substring(trim_text, r'(^[+\-][0-9\.]+)'),  # check for a number prefixed with a sign
-            func.nullif(
-                func.regexp_replace(trim_text, r'[^0-9\.]+', '', 'g'),  # remove all the non-numeric characters
-                ''
-            )
-        )
-
-    return compiler.process(sql_only_numeric(arg), **kw)
+def compile_sql_numericize(element: sql_numericize, compiler: SQLCompiler, **kw: Any) -> str:
+    """Postgres: SUBSTRING(text FROM pattern) is the first match, and regexp_replace needs 'g' to replace them all."""
+    text, = list(element.clauses)
+    return compiler.process(_numericize(text, func.substring, 'g'), **kw)
 
 
 @compiles(sql_numericize, 'databend')
-def compile_sql_numericize_databend(element, compiler, **kw):
-    """
-    Turn common number formatting into a number. use metric abbreviations, remove stuff like $, etc.
-    """
-    arg, = list(element.clauses)
+def compile_sql_numericize_databend(element: sql_numericize, compiler: SQLCompiler, **kw: Any) -> str:
+    """Databend: regexp_replace from position 1 replaces every match when its occurrence is 0."""
+    text, = list(element.clauses)
+    return compiler.process(_numericize(text, func.regexp_substr, 1, 0), **kw)
 
-    def sql_only_numeric(text):
-        # Returns substring of numeric values only (-, ., numbers, scientific notation)
-        cast_text = func.cast(text, sqlalchemy.Text)
-        trim_text = func.trim(cast_text)  # trim so that when we check for a sign at the beginning, we ignore spaces
-        return func.coalesce(
-            func.regexp_substr(trim_text, r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))'),  # check for valid scientific notation
-            func.regexp_substr(trim_text, r'(^[+\-][0-9\.]+)'),  # check for a number prefixed with a sign
-            func.nullif(
-                func.regexp_replace(trim_text, r'[^0-9\.]+', '', 1, 0),  # remove all the non-numeric characters
-                ''
-            )
-        )
 
-    return compiler.process(sql_only_numeric(arg), **kw)
+@compiles(sql_numericize, 'starrocks', 'snowflake', 'databricks')
+def compile_sql_numericize_three_argument_replace(element: sql_numericize, compiler: SQLCompiler, **kw: Any) -> str:
+    """regexp_replace with three arguments replaces every match on these warehouses, and none reads the default's 'g'
+    flag: StarRocks has no fourth argument, and Snowflake and Spark take a position there. StarRocks spells
+    regexp_substr through regexp_extract (see compile_regexp_substr_starrocks)."""
+    text, = list(element.clauses)
+    return compiler.process(_numericize(text, func.regexp_substr), **kw)
 
-@compiles(sql_numericize, 'starrocks')
-def compile_sql_numericize_starrocks(element, compiler, **kw):
-    """
-    Turn common number formatting into a number. use metric abbreviations, remove stuff like $, etc.
-    """
-    arg, = list(element.clauses)
-
-    def sql_only_numeric(text):
-        # Returns substring of numeric values only (-, ., numbers, scientific notation)
-        cast_text = func.cast(text, sqlalchemy.Text)
-        trim_text = func.trim(cast_text)  # trim so that when we check for a sign at the beginning, we ignore spaces
-        return func.coalesce(
-            func.nullif(
-                func.regexp_extract(trim_text, r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))', 0),  # check for valid scientific notation
-                '',
-            ),
-            func.nullif(
-                func.regexp_extract(trim_text, r'(^[+\-][0-9\.]+)', 0),  # check for a number prefixed with a sign
-                '',
-            ),
-            func.nullif(
-                func.regexp_replace(trim_text, r'[^0-9\.]+', ''),  # remove all the non-numeric characters
-                ''
-            )
-        )
-
-    return compiler.process(sql_only_numeric(arg), **kw)
-
-@compiles(sql_numericize, 'snowflake')
-def compile_sql_numericize_snowflake(element, compiler, **kw):
-    """
-    Turn common number formatting into a number. use metric abbreviations, remove stuff like $, etc.
-    """
-    # Snowflake: REGEXP_SUBSTR(subject, pattern) returns the first whole match
-    # (NULL when none); 3-arg REGEXP_REPLACE replaces all occurrences
-    # (occurrence defaults to 0) — a Postgres-style 'g' 4th argument would
-    # error as an invalid <position>.
-    arg, = list(element.clauses)
-
-    def sql_only_numeric(text):
-        # Returns substring of numeric values only (-, ., numbers, scientific notation)
-        cast_text = func.cast(text, sqlalchemy.Text)
-        trim_text = func.trim(cast_text)  # trim so that when we check for a sign at the beginning, we ignore spaces
-        return func.coalesce(
-            func.regexp_substr(trim_text, r'([+\-]?(\d+\.?\d*[Ee][+\-]?\d+))'),  # check for valid scientific notation
-            func.regexp_substr(trim_text, r'(^[+\-][0-9\.]+)'),  # check for a number prefixed with a sign
-            func.nullif(
-                func.regexp_replace(trim_text, r'[^0-9\.]+', ''),  # remove all the non-numeric characters
-                ''
-            )
-        )
-
-    return compiler.process(sql_only_numeric(arg), **kw)
 
 class sql_integerize_round(GenericFunction):
     name = 'integerize_round'
