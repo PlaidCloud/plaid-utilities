@@ -1,10 +1,10 @@
 chardet
 numpy
 pandas<3.0.0
-plaidcloud-rpc>=1.19.0
+plaidcloud-rpc>=1.33.0  # 1.33.0 swapped its orjson for meteorjson; older ones pull the vulnerable orjson back in
 PyYAML
 requests
-orjson
+meteorjson[orjson]>=3.13.0  # orjson with PYSEC-2026-4403..4406 fixed; the extra makes `import orjson` load it
 SQLAlchemy<2.1  # snowflake-sqlalchemy does not support 2.1: it subclasses sqlalchemy.orm.context.ORMSelectCompileState, which 2.1 renamed to _ORMSelectCompileState, so merely LOADING the snowflake dialect raises AttributeError. 2.1 also renamed _DropView and switched postgresql:// to the psycopg3 driver. Unpinned, this repo's CI went red the day 2.1.1 published, on master as much as on any branch. Lift the ceiling when snowflake-sqlalchemy ships 2.1 support.
 texttable
 toolz
