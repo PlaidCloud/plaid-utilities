@@ -2114,7 +2114,7 @@ class NumericizeContract:
 
     def test_the_sign_is_one_bracket_pair_or_a_leading_sign(self):
         params = self.compile_numericize().params
-        self.assertEqual('^[(][^()]*[0-9][^()]*[)]$|^[-+][^0-9A-Za-z]*[0-9.]', params[f'{self.first_match}_1'])
+        self.assertEqual('^[(][^()A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]$|^[-+][^0-9A-Za-z]*[0-9.]', params[f'{self.first_match}_1'])
         self.assertEqual(['(', '-', '-', '-', '+', '+', ''], [params[f'param_{n}'] for n in range(1, 8)])
 
     def test_the_number_is_scientific_notation_else_every_digit_and_point(self):
@@ -2153,7 +2153,9 @@ class TestNumericizeReadings(BaseTest):
             '-12abc34': '-1234', '-ABC123': '123', '$-1,234': '1234', 'x-1.5E3': '1.5E3',
             '(999)': '-999', '  (999)  ': '-999', '(1,234.50)': '-1234.50', '( $1,234.50 )': '-1234.50',
             '(-999)': '-999', '(1.5E3)': '-1.5E3', '(-1.5E3)': '-1.5E3',
+            '(1.5e3)': '-1.5e3', '(€1,234)': '-1234', '-(5)': '-5', '+(5)': '+5',
             '(999': '999', '999)': '999', '(.)': '.', '(...)': '...', '(5) (6)': '56', '(approx) 12 (est)': '12',
+            '(see note 2)': '2', '(1 of 3)': '13', '(1,234 CR)': '1234', '(A12)': '12',
             '()': None, '(abc)': None, 'abc': None, '': None,
         }
         for text, expected in cases.items():
@@ -2220,7 +2222,7 @@ class TestNumericizeDatabricks(NumericizeContract, DatabricksTest):
         expr = sqlalchemy.func.numericize(sqlalchemy.column('t'))
         self.assertEqual(
             f"nullif(concat(CASE substr(regexp_substr({trimmed}, "
-            "'^[(][^()]*[0-9][^()]*[)]$|^[-+][^0-9A-Za-z]*[0-9.]'), 1, 1) "
+            "'^[(][^()A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]$|^[-+][^0-9A-Za-z]*[0-9.]'), 1, 1) "
             "WHEN '(' THEN '-' WHEN '-' THEN '-' WHEN '+' THEN '+' ELSE '' END, "
             rf"coalesce(regexp_substr({trimmed}, '(\\d+\\.?\\d*[Ee][+\\-]?\\d+)'), "
             rf"regexp_replace({trimmed}, '[^0-9\\.]+', ''))), '')",

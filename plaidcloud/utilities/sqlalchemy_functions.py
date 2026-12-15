@@ -1016,8 +1016,9 @@ def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], 
     sign comes from the start of the trimmed text, and a sign anywhere else is ignored:
     - a `+` or `-` with nothing but spaces and symbols before the first digit or point is kept: `-$1,234.50` gives
       `-1234.50` and `+1,234` gives `+1234`, but `-ABC123` gives `123`;
-    - one pair of brackets around the whole value, with a digit inside, is a minus, since that is how accounting
-      data writes a negative: `(1,234.50)` gives `-1234.50` and `(-999)` gives `-999`, but `(5) (6)` gives `56`.
+    - one pair of brackets around a number, with no letter inside but an exponent's E, is a minus, since that is how
+      accounting data writes a negative: `(1,234.50)` gives `-1234.50` and `(-999)` gives `-999`, but `(5) (6)`
+      gives `56` and `(note 2)` gives `2`.
 
     Each reference to the trimmed text is another regex per row, and a nested numericize multiplies them, so one
     anchored pattern reads both kinds of sign. It puts `(`, `-` and `.` in bracket expressions rather than behind a
@@ -1033,7 +1034,9 @@ def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], 
     trimmed = func.trim(func.cast(text, sqlalchemy.Text))
     sign = sqlalchemy.case(
         {'(': '-', '-': '-', '+': '+'},
-        value=func.substr(first_match(trimmed, '^[(][^()]*[0-9][^()]*[)]$|^[-+][^0-9A-Za-z]*[0-9.]'), 1, 1),
+        value=func.substr(
+            first_match(trimmed, '^[(][^()A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]$|^[-+][^0-9A-Za-z]*[0-9.]'), 1, 1
+        ),
         else_='',
     )
     unsigned = func.coalesce(
