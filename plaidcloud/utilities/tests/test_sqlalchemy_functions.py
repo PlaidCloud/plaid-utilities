@@ -3436,7 +3436,10 @@ class TestDatabricksBareDecimal(DatabricksTest):
         sql = self._sql(sqlalchemy.func.import_cast(sqlalchemy.column('c'), 'integer', 'YYYY-MM-DD', False))
         self.assertEqual('round(try_cast(c AS DECIMAL(38, 10)))', sql)
 
-    def test_integerize_truncate_truncates(self):
+    def test_integerize_truncate_is_the_int_cast_alone(self):
+        """Spark's trunc() takes a date and a unit; its DECIMAL to INT cast truncates toward zero by itself."""
         sql = self._sql(sqlalchemy.func.integerize_truncate(sqlalchemy.column('x')))
-        self.assertTrue(sql.startswith('try_cast(trunc('), sql)
+        self.assertTrue(sql.startswith('try_cast(try_cast(nullif('), sql)
+        self.assertTrue(sql.endswith(" AS DECIMAL(38, 10)) AS INT)"), sql)
+        self.assertNotIn('trunc(', sql)
         self.assertNotIn('round(', sql)

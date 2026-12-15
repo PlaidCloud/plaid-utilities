@@ -1111,6 +1111,14 @@ def compile_sql_integerize_truncate(element, compiler, **kw):
     return compiler.process(func.cast(func.trunc(_squash_to_numeric(arg)), sqlalchemy.Integer), **kw)
 
 
+@compiles(sql_integerize_truncate, 'databricks')
+def compile_sql_integerize_truncate_databricks(element: sql_integerize_truncate, compiler: SQLCompiler, **kw: Any) -> str:
+    """Spark's trunc() takes a date and a unit, and its DECIMAL to INT cast already truncates toward zero."""
+    arg, = list(element.clauses)
+
+    return compiler.process(func.cast(_squash_to_numeric(arg), sqlalchemy.Integer), **kw)
+
+
 @compiles(sql_integerize_truncate, 'databend')
 def compile_sql_integerize_truncate_databend(element, compiler, **kw):
     """
