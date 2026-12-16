@@ -1014,7 +1014,8 @@ def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], 
 
     The number is the first one in scientific notation, with `-` for a minus in its exponent, else every digit and
     point once the rest is stripped. Its sign is read from the text as a whole, in one of three shapes, and a sign
-    anywhere else is ignored. A minus is `-` or U+2212 MINUS SIGN wherever it appears:
+    anywhere else is ignored. A minus is `-`, U+2212 MINUS SIGN, U+2013 EN DASH or U+FF0D FULLWIDTH HYPHEN-MINUS,
+    wherever it appears:
     - a `+` or minus with only spaces and symbols before it and before the first digit or point: `-$1,234.50` and
       `$-1,234.50` give `-1234.50` and `+1,234` gives `+1234`, but `-ABC123` gives `123` and `USD -5` gives `5`;
     - a minus ending a value that has no other sign, no letter and no bracket, as SAP exports a negative:
@@ -1023,20 +1024,22 @@ def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], 
       accounting data writes a negative: `(1,234.50)` gives `-1234.50` and `(-999)` gives `-999`, but `(5) (6)`
       gives `56` and `(note 2)` gives `2`.
 
-    The brackets and the trailing minus may be padded with whitespace, which the pattern reads rather than trim(),
-    since trim() strips only spaces on every warehouse. The padding is the ASCII whitespace, the no-break spaces that
-    numbers are padded and grouped with (U+00A0, U+2007 FIGURE SPACE, U+202F NARROW NO-BREAK SPACE), and Java's
-    other line terminators (U+0085, U+2028, U+2029): Spark's `$` also matches before a final line terminator, so one
-    that was not padding would make `(5)` followed by it read -5 on Databricks alone.
+    The brackets and the trailing minus may be padded with Unicode's White_Space characters, which the pattern reads
+    rather than trim(), since trim() strips only spaces on every warehouse. They are listed one by one, since a
+    non-ASCII range in a POSIX bracket expression depends on collation, and they take in every Java line terminator,
+    which Spark's `$` also matches before, so `(5)` and a line break read the same on Databricks as everywhere else.
 
     Each reference to the text is another regex per row, and a nested numericize multiplies them, so one anchored
     pattern reads all three shapes, and the sign is the first bracket or sign mark in its match. No text matches two
-    of the shapes, so engines that take the longest match and engines that take the first alternative agree. The
-    patterns write `(`, `.`, a minus and whitespace inside bracket expressions as themselves, and no bracket
-    expression holds a backslash: a POSIX bracket expression (Snowflake) reads one as itself, Spark reads backslash
-    escapes in string literals, and Java reads `[[:space:]]` as the characters of `:space:`. concat() joins sign and
-    number rather than `||`, whose Databend rendering drops literal_binds; Postgres' concat() skips a NULL where the
-    others return one, and nullif() turns its '' back into NULL.
+    of the shapes, so engines that take the longest match and engines that take the first alternative agree. A run
+    of digits splits only one way, since the class before a shape's first digit excludes digits and the scientific
+    fraction is one optional group, so Spark's backtracking Java regex does not try every split of a long run. The
+    patterns hold no backslash and spell a digit `[0-9]`: a POSIX bracket expression (Snowflake) reads a backslash
+    as itself, Spark reads backslash escapes in string literals, the shorthand digit class takes any Unicode digit in
+    Databend's Rust regex, and Java reads `[[:space:]]` as the characters of `:space:`. The scientific pattern is
+    wrapped in a group because Postgres' SUBSTRING returns the first group. concat() joins sign and number rather
+    than `||`, whose Databend rendering drops literal_binds; Postgres' concat() skips a NULL where the others return
+    one, and nullif() turns its '' back into NULL.
 
     Args:
         text: the value to read.
@@ -1044,22 +1047,23 @@ def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], 
         replace_every: the arguments after the replacement that make the dialect's regexp_replace replace every match.
     """
     as_text = func.cast(text, sqlalchemy.Text)
-    minus = '\u2212'
-    padding = '[ \t\n\x0b\x0c\r\x85\xa0\u2007\u2028\u2029\u202f]*'
+    unicode_minuses = '\u2212\u2013\uff0d'
+    padding = ('[\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a'
+               '\u2028\u2029\u202f\u205f\u3000]*')
     sign_span = first_match(as_text, '|'.join((
-        f'^{padding}[(][^()A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]{padding}$',
-        f'^[^0-9A-Za-z()+{minus}-]*[+{minus}-][^0-9A-Za-z]*[0-9.]',
-        f'^[^A-Za-z()+{minus}-]*[0-9][^A-Za-z()+{minus}-]*[{minus}-]{padding}$',
+        f'^{padding}[(][^()0-9A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]{padding}$',
+        f'^[^0-9A-Za-z()+{unicode_minuses}-]*[+{unicode_minuses}-][^0-9A-Za-z]*[0-9.]',
+        f'^[^0-9A-Za-z()+{unicode_minuses}-]*[0-9][^A-Za-z()+{unicode_minuses}-]*[{unicode_minuses}-]{padding}$',
     )))
     sign = sqlalchemy.case(
-        {'(': '-', '-': '-', minus: '-', '+': '+'},
-        value=func.substr(func.regexp_replace(sign_span, f'[^(+{minus}-]', '', *replace_every), 1, 1),
+        {'(': '-', '-': '-', '+': '+'} | dict.fromkeys(unicode_minuses, '-'),
+        value=func.substr(func.regexp_replace(sign_span, f'[^(+{unicode_minuses}-]', '', *replace_every), 1, 1),
         else_='',
     )
-    unsigned = func.coalesce(
-        func.replace(first_match(as_text, rf'(\d+\.?\d*[Ee][+{minus}-]?\d+)'), minus, '-'),
-        func.regexp_replace(as_text, '[^0-9.]+', '', *replace_every),
-    )
+    scientific = first_match(as_text, f'([0-9]+([.][0-9]*)?[Ee][+{unicode_minuses}-]?[0-9]+)')
+    for minus in unicode_minuses:
+        scientific = func.replace(scientific, minus, '-')
+    unsigned = func.coalesce(scientific, func.regexp_replace(as_text, '[^0-9.]+', '', *replace_every))
     return func.nullif(func.concat(sign, unsigned), '')
 
 
