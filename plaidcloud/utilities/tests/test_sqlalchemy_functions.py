@@ -2102,7 +2102,8 @@ class TestDateDiffSnowflake(SnowflakeTest):
 class NumericizeContract:
     """What every dialect's numericize carries: a sign read from the text as a whole (a leading sign, a trailing
     minus, or one pair of brackets around a number, the last two padded with Unicode's White_Space characters), in
-    front of the first number in scientific notation or else every digit and point. U+2212 MINUS SIGN is a minus."""
+    front of the first number in scientific notation or else every digit and point. U+2212 MINUS SIGN, U+2013 EN DASH
+    and U+FF0D FULLWIDTH HYPHEN-MINUS are a minus too."""
 
     first_match = 'regexp_substr'
     padding = ('[\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a'
@@ -2136,6 +2137,13 @@ class NumericizeContract:
         self.assertEqual(f'([0-9]+([.][0-9]*)?[Ee][+{self.minuses}-]?[0-9]+)', params[f'{self.first_match}_2'])
         self.assertEqual(['\u2212', '-', '\u2013', '-', '\uff0d', '-'], [params[f'replace_{n}'] for n in range(1, 7)])
         self.assertIn('[^0-9.]+', params.values())
+
+    def test_no_pattern_holds_a_backslash(self):
+        r"""Snowflake reads a backslash inside a POSIX bracket expression as itself, so `[^0-9\.]+` would keep one in
+        the number there, where Python's re, and so TestNumericizeReadings, reads it as `[^0-9.]+`. Only the patterns
+        themselves can show it."""
+        params = self.compile_numericize().params
+        self.assertEqual([], [value for value in params.values() if isinstance(value, str) and '\\' in value])
 
     def test_literal_binds_reach_a_literal_argument(self):
         """View DDL compiles with literal_binds, which every function under numericize, the concat() that adds the
