@@ -2101,34 +2101,53 @@ class TestDateDiffSnowflake(SnowflakeTest):
 
 class NumericizeContract:
     """What every dialect's numericize carries: a sign read from the text as a whole (a leading sign, a trailing
-    minus, or one pair of brackets around a number), in front of the first number in scientific notation or else
-    every digit and point."""
+    minus, or one pair of brackets around a number, the last two padded with Unicode's White_Space characters), in
+    front of the first number in scientific notation or else every digit and point. U+2212 MINUS SIGN, U+2013 EN DASH
+    and U+FF0D FULLWIDTH HYPHEN-MINUS are a minus too."""
 
     first_match = 'regexp_substr'
-    sign_pattern = ('^[(][^()A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]$'
-                    '|^[^0-9A-Za-z()+-]*[-+][^0-9A-Za-z]*[0-9.]'
-                    '|^[^A-Za-z()+-]*[0-9][^A-Za-z()+-]*-$')
-    sign_cases = ('WHEN %(param_1)s THEN %(param_2)s WHEN %(param_3)s THEN %(param_4)s '
-                  'WHEN %(param_5)s THEN %(param_6)s ELSE %(param_7)s END')
+    padding = ('[\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a'
+               '\u2028\u2029\u202f\u205f\u3000]*')
+    minuses = '\u2212\u2013\uff0d'
+    sign_pattern = (f'^{padding}[(][^()0-9A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]{padding}$'
+                    f'|^[^0-9A-Za-z()+{minuses}-]*[+{minuses}-][^0-9A-Za-z]*[0-9.]'
+                    f'|^[^0-9A-Za-z()+{minuses}-]*[0-9][^A-Za-z()+{minuses}-]*[{minuses}-]{padding}$')
+    sign_cases = (' '.join(f'WHEN %(param_{n})s THEN %(param_{n + 1})s' for n in range(1, 13, 2))
+                  + ' ELSE %(param_13)s END')
 
     def compile_numericize(self):
         expr = sqlalchemy.func.numericize(sqlalchemy.column('t'))
         return expr.compile(dialect=self.eng.dialect, compile_kwargs={"render_postcompile": True})
 
+    @staticmethod
+    def hyphenated(scientific: str) -> str:
+        """The scientific match with each Unicode minus replaced by `-`."""
+        return (f'replace(replace(replace({scientific}, %(replace_1)s, %(replace_2)s), %(replace_3)s, %(replace_4)s), '
+                '%(replace_5)s, %(replace_6)s)')
+
     def test_the_sign_is_the_first_bracket_or_sign_mark_of_one_of_three_shapes(self):
         params = self.compile_numericize().params
         self.assertEqual(self.sign_pattern, params[f'{self.first_match}_1'])
-        self.assertEqual('[^(+-]', params['regexp_replace_1'])
-        self.assertEqual(['(', '-', '-', '-', '+', '+', ''], [params[f'param_{n}'] for n in range(1, 8)])
+        self.assertEqual(f'[^(+{self.minuses}-]', params['regexp_replace_1'])
+        self.assertEqual(['(', '-', '-', '-', '+', '+', '\u2212', '-', '\u2013', '-', '\uff0d', '-', ''],
+                         [params[f'param_{n}'] for n in range(1, 14)])
 
     def test_the_number_is_scientific_notation_else_every_digit_and_point(self):
         params = self.compile_numericize().params
-        self.assertEqual(r'(\d+\.?\d*[Ee][+\-]?\d+)', params[f'{self.first_match}_2'])
-        self.assertIn(r'[^0-9\.]+', params.values())
+        self.assertEqual(f'([0-9]+([.][0-9]*)?[Ee][+{self.minuses}-]?[0-9]+)', params[f'{self.first_match}_2'])
+        self.assertEqual(['\u2212', '-', '\u2013', '-', '\uff0d', '-'], [params[f'replace_{n}'] for n in range(1, 7)])
+        self.assertIn('[^0-9.]+', params.values())
+
+    def test_no_pattern_holds_a_backslash(self):
+        r"""Snowflake reads a backslash inside a POSIX bracket expression as itself, so `[^0-9\.]+` would keep one in
+        the number there, where Python's re, and so TestNumericizeReadings, reads it as `[^0-9.]+`. Only the patterns
+        themselves can show it."""
+        params = self.compile_numericize().params
+        self.assertEqual([], [value for value in params.values() if isinstance(value, str) and '\\' in value])
 
     def test_literal_binds_reach_a_literal_argument(self):
-        """View DDL compiles with literal_binds, which the trim under numericize, and the concat() that adds the
-        sign, have to pass on."""
+        """View DDL compiles with literal_binds, which every function under numericize, the concat() that adds the
+        sign among them, has to pass on."""
         expr = sqlalchemy.func.numericize(sqlalchemy.literal('(1,234.50)'))
         sql = str(expr.compile(dialect=self.eng.dialect, compile_kwargs={"literal_binds": True}))
         self.assertEqual(3, sql.count("'(1,234.50)'"))
@@ -2143,12 +2162,16 @@ class TestNumericizeReadings(BaseTest):
 
     def read(self, text: str) -> str | None:
         params = sqlalchemy.func.numericize(sqlalchemy.column('t')).compile(dialect=self.eng.dialect).params
-        trimmed = text.strip(' ')
-        span = re.search(params['substring_1'], trimmed)
+        span = re.search(params['substring_1'], text)
         marks = re.sub(params['regexp_replace_1'], '', span.group(0)) if span else ''
-        sign = {'(': '-', '-': '-', '+': '+'}.get(marks[:1], '')
-        scientific = re.search(params['substring_2'], trimmed)
-        number = scientific.group(0) if scientific else re.sub(params['regexp_replace_4'], '', trimmed)
+        sign = {'': '', '+': '+'}.get(marks[:1], '-')
+        scientific = re.search(params['substring_2'], text)
+        if scientific:
+            number = scientific.group(0)
+            for n in range(1, 7, 2):
+                number = number.replace(params[f'replace_{n}'], params[f'replace_{n + 1}'])
+        else:
+            number = re.sub(params['regexp_replace_4'], '', text)
         return (sign + number) or None
 
     def test_readings(self):
@@ -2166,6 +2189,31 @@ class TestNumericizeReadings(BaseTest):
             '(999': '999', '999)': '999', '(.)': '.', '(...)': '...', '(5) (6)': '56', '(approx) 12 (est)': '12',
             '(see note 2)': '2', '(1 of 3)': '13', '(1,234 CR)': '1234', '(A12)': '12',
             '()': None, '(abc)': None, 'abc': None, '': None,
+            '(5)\t': '-5', '\t(5)': '-5', '\xa0(5)': '-5', '(5)\xa0': '-5', '\x0b(5)\x0c': '-5',
+            '\u2007(5)\u202f': '-5', '\r\n(1,234.50)\r\n': '-1234.50', '1,234-\t': '-1234', '1,234-\xa0': '-1234',
+            '1,234 -\t ': '-1234', '\t1,234-\u202f': '-1234', '(5)\t(6)': '56', '(5)\tx': '5', '1,234-\tx': '1234',
+            '\t(abc)\t': None, '\t': None,
+            '(5)\n': '-5', '(5)\r': '-5', '(5)\r\n': '-5', '(5)\x85': '-5', '(5)\u2028': '-5', '(5)\u2029': '-5',
+            '(5)\n\n': '-5', '1,234-\n': '-1234', '1,234-\u2028': '-1234', '(5)\n(6)': '56', '(5)\nx': '5',
+            '12-34-\n': '1234',
+            '\u22125': '-5', '\u2212 5': '-5', '\u2212.5': '-.5', '\u22121.5E3': '-1.5E3', '$\u22121,234': '-1234',
+            '\u2212$1,234.50': '-1234.50', '(\u22125)': '-5', '(\u2212999)': '-999', '1,234\u2212': '-1234',
+            '1,234.50 \u2212': '-1234.50', '\u22125\u2212': '-5', '\u2212ABC123': '123', 'USD \u22125': '5',
+            '12\u221234\u2212': '1234', '12-34\u2212': '1234', '12\u221234-': '1234', '+5\u2212': '+5', '\u2212': None,
+            '\xa0(\u22121,234.50)\t': '-1234.50', '1,234\u2212\r\n': '-1234',
+            '1.5E\u22123': '1.5E-3', '1.5e\u22123': '1.5e-3', '(1.5E\u22123)': '-1.5E-3',
+            '\u22121.5E\u22123': '-1.5E-3',
+            '1.5E\u22123\u2212': '1.5E-3', '12E\u221234\u2212': '12E-34', '1.5E-3': '1.5E-3', '1.5E+3': '1.5E+3',
+            '1\\2': '12', '(1\\234)': '-1234', '1.5E\\3': '1.53',
+            '(5)\u2009': '-5', '\u3000(5)\u3000': '-5', '\u1680(5)': '-5', '(5)\u205f': '-5', '\u2000(5)\u200a': '-5',
+            '(5)\u2003': '-5', '1,234-\u2009': '-1234', '1,234-\u3000': '-1234', '1,234-\u1680': '-1234',
+            '1,234-\u205f': '-1234', '(5)\u200b': '5', '(5)\ufeff': '5', '(5)\x1c': '5',
+            '\u0663e5': '5', '2\u0660e3': '23', '\u0661\u0662\u0663': None,
+            '(' + '1' * 3000 + ')': '-' + '1' * 3000, '1' * 3000 + '-': '-' + '1' * 3000,
+            '1' * 3000 + 'x': '1' * 3000, '1' * 3000 + 'E5': '1' * 3000 + 'E5',
+            '\u20135': '-5', '5\u2013': '-5', '(\u20135)': '-5', '$\u20131,234': '-1234', '1.5E\u20133': '1.5E-3',
+            '\uff0d5': '-5', '5\uff0d': '-5', '(\uff0d5)': '-5', '$\uff0d1,234': '-1234', '1.5E\uff0d3': '1.5E-3',
+            '5\u201310': '510', '2020\u20132021': '20202021', '5\uff0d10': '510', '\u2013ABC123': '123',
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
@@ -2176,12 +2224,13 @@ class TestNumericize(NumericizeContract, BaseTest):
     first_match = 'substring'
 
     def test_numericize(self):
-        trimmed = 'trim(CAST(CAST(t AS TEXT) AS TEXT))'
+        as_text = 'CAST(t AS TEXT)'
+        scientific = self.hyphenated(f'SUBSTRING({as_text} FROM %(substring_2)s)')
         self.assertEqual(
-            f'nullif(concat(CASE substr(regexp_replace(SUBSTRING({trimmed} FROM %(substring_1)s), '
+            f'nullif(concat(CASE substr(regexp_replace(SUBSTRING({as_text} FROM %(substring_1)s), '
             '%(regexp_replace_1)s, %(regexp_replace_2)s, %(regexp_replace_3)s), %(substr_1)s, %(substr_2)s) '
-            f'{self.sign_cases}, coalesce(SUBSTRING({trimmed} FROM %(substring_2)s), '
-            f'regexp_replace({trimmed}, %(regexp_replace_4)s, %(regexp_replace_5)s, %(regexp_replace_6)s))), '
+            f'{self.sign_cases}, coalesce({scientific}, '
+            f'regexp_replace({as_text}, %(regexp_replace_4)s, %(regexp_replace_5)s, %(regexp_replace_6)s))), '
             '%(nullif_1)s)',
             str(self.compile_numericize()))
         params = self.compile_numericize().params
@@ -2190,12 +2239,13 @@ class TestNumericize(NumericizeContract, BaseTest):
 
 class TestNumericizeDatabend(NumericizeContract, DatabendTest):
     def test_numericize(self):
-        trimmed = 'TRIM(CAST(CAST(t AS TEXT) AS TEXT))'
+        as_text = 'CAST(t AS TEXT)'
+        scientific = self.hyphenated(f'regexp_substr({as_text}, %(regexp_substr_2)s)')
         self.assertEqual(
-            f'nullif(concat(CASE substr(regexp_replace(regexp_substr({trimmed}, %(regexp_substr_1)s), '
+            f'nullif(concat(CASE substr(regexp_replace(regexp_substr({as_text}, %(regexp_substr_1)s), '
             '%(regexp_replace_1)s, %(regexp_replace_2)s, %(regexp_replace_3)s, %(regexp_replace_4)s), '
-            f'%(substr_1)s, %(substr_2)s) {self.sign_cases}, coalesce(regexp_substr({trimmed}, %(regexp_substr_2)s), '
-            f'regexp_replace({trimmed}, %(regexp_replace_5)s, %(regexp_replace_6)s, %(regexp_replace_7)s, '
+            f'%(substr_1)s, %(substr_2)s) {self.sign_cases}, coalesce({scientific}, '
+            f'regexp_replace({as_text}, %(regexp_replace_5)s, %(regexp_replace_6)s, %(regexp_replace_7)s, '
             '%(regexp_replace_8)s))), %(nullif_1)s)',
             str(self.compile_numericize()))
         params = self.compile_numericize().params
@@ -2204,13 +2254,15 @@ class TestNumericizeDatabend(NumericizeContract, DatabendTest):
 
 class TestNumericizeStarrocks(NumericizeContract, StarrocksTest):
     def test_numericize(self):
-        trimmed = 'trim(CAST(CAST(t AS STRING) AS STRING))'
+        as_text = 'CAST(t AS STRING)'
+        scientific = self.hyphenated(
+            f'nullif(regexp_extract({as_text}, %(regexp_substr_2)s, %(regexp_extract_2)s), %(nullif_2)s)')
         self.assertEqual(
-            f'nullif(concat(CASE substr(regexp_replace(nullif(regexp_extract({trimmed}, %(regexp_substr_1)s, '
+            f'nullif(concat(CASE substr(regexp_replace(nullif(regexp_extract({as_text}, %(regexp_substr_1)s, '
             '%(regexp_extract_1)s), %(nullif_1)s), %(regexp_replace_1)s, %(regexp_replace_2)s), %(substr_1)s, '
             f'%(substr_2)s) {self.sign_cases}, '
-            f'coalesce(nullif(regexp_extract({trimmed}, %(regexp_substr_2)s, %(regexp_extract_2)s), %(nullif_2)s), '
-            f'regexp_replace({trimmed}, %(regexp_replace_3)s, %(regexp_replace_4)s))), %(nullif_3)s)',
+            f'coalesce({scientific}, '
+            f'regexp_replace({as_text}, %(regexp_replace_3)s, %(regexp_replace_4)s))), %(nullif_3)s)',
             str(self.compile_numericize()))
 
 
@@ -2218,28 +2270,31 @@ class TestNumericizeSnowflake(NumericizeContract, SnowflakeTest):
     def test_numericize(self):
         """REGEXP_SUBSTR(subject, pattern) is the first whole match or NULL; three-argument REGEXP_REPLACE replaces
         every match (occurrence defaults to 0)."""
-        trimmed = 'trim(CAST(CAST(t AS TEXT) AS TEXT))'
+        as_text = 'CAST(t AS TEXT)'
+        scientific = self.hyphenated(f'regexp_substr({as_text}, %(regexp_substr_2)s)')
         self.assertEqual(
-            f'nullif(concat(CASE substr(regexp_replace(regexp_substr({trimmed}, %(regexp_substr_1)s), '
+            f'nullif(concat(CASE substr(regexp_replace(regexp_substr({as_text}, %(regexp_substr_1)s), '
             '%(regexp_replace_1)s, %(regexp_replace_2)s), %(substr_1)s, %(substr_2)s) '
-            f'{self.sign_cases}, coalesce(regexp_substr({trimmed}, %(regexp_substr_2)s), '
-            f'regexp_replace({trimmed}, %(regexp_replace_3)s, %(regexp_replace_4)s))), %(nullif_1)s)',
+            f'{self.sign_cases}, coalesce({scientific}, '
+            f'regexp_replace({as_text}, %(regexp_replace_3)s, %(regexp_replace_4)s))), %(nullif_1)s)',
             str(self.compile_numericize()))
 
 
 class TestNumericizeDatabricks(NumericizeContract, DatabricksTest):
     def test_numericize(self):
-        """Spark reads a string literal's backslash escapes, so the patterns' backslashes arrive doubled. The
-        Postgres default it used to fall through to passed a pattern as substring()'s position, and 'g' as
+        """The Postgres default it used to fall through to passed a pattern as substring()'s position, and 'g' as
         regexp_replace's."""
-        trimmed = 'trim(try_cast(try_cast(t AS STRING) AS STRING))'
+        as_text = 'try_cast(t AS STRING)'
         expr = sqlalchemy.func.numericize(sqlalchemy.column('t'))
         self.assertEqual(
-            f"nullif(concat(CASE substr(regexp_replace(regexp_substr({trimmed}, '{self.sign_pattern}'), "
-            "'[^(+-]', ''), 1, 1) "
-            "WHEN '(' THEN '-' WHEN '-' THEN '-' WHEN '+' THEN '+' ELSE '' END, "
-            rf"coalesce(regexp_substr({trimmed}, '(\\d+\\.?\\d*[Ee][+\\-]?\\d+)'), "
-            rf"regexp_replace({trimmed}, '[^0-9\\.]+', ''))), '')",
+            f"nullif(concat(CASE substr(regexp_replace(regexp_substr({as_text}, '{self.sign_pattern}'), "
+            f"'[^(+{self.minuses}-]', ''), 1, 1) "
+            "WHEN '(' THEN '-' WHEN '-' THEN '-' WHEN '+' THEN '+' "
+            "WHEN '\u2212' THEN '-' WHEN '\u2013' THEN '-' WHEN '\uff0d' THEN '-' ELSE '' END, "
+            f"coalesce(replace(replace(replace(regexp_substr({as_text}, "
+            f"'([0-9]+([.][0-9]*)?[Ee][+{self.minuses}-]?[0-9]+)'), "
+            "'\u2212', '-'), '\u2013', '-'), '\uff0d', '-'), "
+            f"regexp_replace({as_text}, '[^0-9.]+', ''))), '')",
             str(expr.compile(dialect=self.eng.dialect, compile_kwargs={"literal_binds": True})))
 
 
