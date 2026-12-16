@@ -2125,8 +2125,9 @@ class NumericizeContract:
 
     def test_the_number_is_scientific_notation_else_every_digit_and_point(self):
         params = self.compile_numericize().params
-        self.assertEqual(r'(\d+\.?\d*[Ee][+\-]?\d+)', params[f'{self.first_match}_2'])
-        self.assertIn(r'[^0-9\.]+', params.values())
+        self.assertEqual('(\\d+\\.?\\d*[Ee][+\u2212-]?\\d+)', params[f'{self.first_match}_2'])
+        self.assertEqual(['\u2212', '-'], [params['replace_1'], params['replace_2']])
+        self.assertIn('[^0-9.]+', params.values())
 
     def test_literal_binds_reach_a_literal_argument(self):
         """View DDL compiles with literal_binds, which every function under numericize, the concat() that adds the
@@ -2149,7 +2150,10 @@ class TestNumericizeReadings(BaseTest):
         marks = re.sub(params['regexp_replace_1'], '', span.group(0)) if span else ''
         sign = {'(': '-', '-': '-', '\u2212': '-', '+': '+'}.get(marks[:1], '')
         scientific = re.search(params['substring_2'], text)
-        number = scientific.group(0) if scientific else re.sub(params['regexp_replace_4'], '', text)
+        if scientific:
+            number = scientific.group(0).replace(params['replace_1'], params['replace_2'])
+        else:
+            number = re.sub(params['regexp_replace_4'], '', text)
         return (sign + number) or None
 
     def test_readings(self):
@@ -2179,6 +2183,10 @@ class TestNumericizeReadings(BaseTest):
             '1,234.50 \u2212': '-1234.50', '\u22125\u2212': '-5', '\u2212ABC123': '123', 'USD \u22125': '5',
             '12\u221234\u2212': '1234', '12-34\u2212': '1234', '12\u221234-': '1234', '+5\u2212': '+5', '\u2212': None,
             '\xa0(\u22121,234.50)\t': '-1234.50', '1,234\u2212\r\n': '-1234',
+            '1.5E\u22123': '1.5E-3', '1.5e\u22123': '1.5e-3', '(1.5E\u22123)': '-1.5E-3',
+            '\u22121.5E\u22123': '-1.5E-3',
+            '1.5E\u22123\u2212': '1.5E-3', '12E\u221234\u2212': '12E-34', '1.5E-3': '1.5E-3', '1.5E+3': '1.5E+3',
+            '1\\2': '12', '(1\\234)': '-1234', '1.5E\\3': '1.53',
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
@@ -2193,7 +2201,8 @@ class TestNumericize(NumericizeContract, BaseTest):
         self.assertEqual(
             f'nullif(concat(CASE substr(regexp_replace(SUBSTRING({as_text} FROM %(substring_1)s), '
             '%(regexp_replace_1)s, %(regexp_replace_2)s, %(regexp_replace_3)s), %(substr_1)s, %(substr_2)s) '
-            f'{self.sign_cases}, coalesce(SUBSTRING({as_text} FROM %(substring_2)s), '
+            f'{self.sign_cases}, coalesce(replace(SUBSTRING({as_text} FROM %(substring_2)s), %(replace_1)s, '
+            '%(replace_2)s), '
             f'regexp_replace({as_text}, %(regexp_replace_4)s, %(regexp_replace_5)s, %(regexp_replace_6)s))), '
             '%(nullif_1)s)',
             str(self.compile_numericize()))
@@ -2207,7 +2216,8 @@ class TestNumericizeDatabend(NumericizeContract, DatabendTest):
         self.assertEqual(
             f'nullif(concat(CASE substr(regexp_replace(regexp_substr({as_text}, %(regexp_substr_1)s), '
             '%(regexp_replace_1)s, %(regexp_replace_2)s, %(regexp_replace_3)s, %(regexp_replace_4)s), '
-            f'%(substr_1)s, %(substr_2)s) {self.sign_cases}, coalesce(regexp_substr({as_text}, %(regexp_substr_2)s), '
+            f'%(substr_1)s, %(substr_2)s) {self.sign_cases}, '
+            f'coalesce(replace(regexp_substr({as_text}, %(regexp_substr_2)s), %(replace_1)s, %(replace_2)s), '
             f'regexp_replace({as_text}, %(regexp_replace_5)s, %(regexp_replace_6)s, %(regexp_replace_7)s, '
             '%(regexp_replace_8)s))), %(nullif_1)s)',
             str(self.compile_numericize()))
@@ -2222,7 +2232,8 @@ class TestNumericizeStarrocks(NumericizeContract, StarrocksTest):
             f'nullif(concat(CASE substr(regexp_replace(nullif(regexp_extract({as_text}, %(regexp_substr_1)s, '
             '%(regexp_extract_1)s), %(nullif_1)s), %(regexp_replace_1)s, %(regexp_replace_2)s), %(substr_1)s, '
             f'%(substr_2)s) {self.sign_cases}, '
-            f'coalesce(nullif(regexp_extract({as_text}, %(regexp_substr_2)s, %(regexp_extract_2)s), %(nullif_2)s), '
+            f'coalesce(replace(nullif(regexp_extract({as_text}, %(regexp_substr_2)s, %(regexp_extract_2)s), '
+            '%(nullif_2)s), %(replace_1)s, %(replace_2)s), '
             f'regexp_replace({as_text}, %(regexp_replace_3)s, %(regexp_replace_4)s))), %(nullif_3)s)',
             str(self.compile_numericize()))
 
@@ -2235,8 +2246,8 @@ class TestNumericizeSnowflake(NumericizeContract, SnowflakeTest):
         self.assertEqual(
             f'nullif(concat(CASE substr(regexp_replace(regexp_substr({as_text}, %(regexp_substr_1)s), '
             '%(regexp_replace_1)s, %(regexp_replace_2)s), %(substr_1)s, %(substr_2)s) '
-            f'{self.sign_cases}, coalesce(regexp_substr({as_text}, %(regexp_substr_2)s), '
-            f'regexp_replace({as_text}, %(regexp_replace_3)s, %(regexp_replace_4)s))), %(nullif_1)s)',
+            f'{self.sign_cases}, coalesce(replace(regexp_substr({as_text}, %(regexp_substr_2)s), %(replace_1)s, '
+            f'%(replace_2)s), regexp_replace({as_text}, %(regexp_replace_3)s, %(regexp_replace_4)s))), %(nullif_1)s)',
             str(self.compile_numericize()))
 
 
@@ -2246,13 +2257,14 @@ class TestNumericizeDatabricks(NumericizeContract, DatabricksTest):
         Postgres default it used to fall through to passed a pattern as substring()'s position, and 'g' as
         regexp_replace's."""
         as_text = 'try_cast(t AS STRING)'
+        minus = '\u2212'
         expr = sqlalchemy.func.numericize(sqlalchemy.column('t'))
         self.assertEqual(
             f"nullif(concat(CASE substr(regexp_replace(regexp_substr({as_text}, '{self.sign_pattern}'), "
             "'[^(+\u2212-]', ''), 1, 1) "
             "WHEN '(' THEN '-' WHEN '-' THEN '-' WHEN '\u2212' THEN '-' WHEN '+' THEN '+' ELSE '' END, "
-            rf"coalesce(regexp_substr({as_text}, '(\\d+\\.?\\d*[Ee][+\\-]?\\d+)'), "
-            rf"regexp_replace({as_text}, '[^0-9\\.]+', ''))), '')",
+            rf"coalesce(replace(regexp_substr({as_text}, '(\\d+\\.?\\d*[Ee][+{minus}-]?\\d+)'), '{minus}', '-'), "
+            f"regexp_replace({as_text}, '[^0-9.]+', ''))), '')",
             str(expr.compile(dialect=self.eng.dialect, compile_kwargs={"literal_binds": True})))
 
 

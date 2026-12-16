@@ -1012,9 +1012,9 @@ class sql_numericize(GenericFunction):
 def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], *replace_every: str | int) -> ColumnElement:
     """`text` as a number string, or NULL when it holds neither a digit nor a point.
 
-    The number is the first one in scientific notation, else every digit and point once the rest is stripped. Its
-    sign is read from the text as a whole, in one of three shapes, and a sign anywhere else is ignored. A minus is
-    `-` or U+2212 MINUS SIGN wherever it appears:
+    The number is the first one in scientific notation, with `-` for a minus in its exponent, else every digit and
+    point once the rest is stripped. Its sign is read from the text as a whole, in one of three shapes, and a sign
+    anywhere else is ignored. A minus is `-` or U+2212 MINUS SIGN wherever it appears:
     - a `+` or minus with only spaces and symbols before it and before the first digit or point: `-$1,234.50` and
       `$-1,234.50` give `-1234.50` and `+1,234` gives `+1234`, but `-ABC123` gives `123` and `USD -5` gives `5`;
     - a minus ending a value that has no other sign, no letter and no bracket, as SAP exports a negative:
@@ -1032,11 +1032,11 @@ def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], 
     Each reference to the text is another regex per row, and a nested numericize multiplies them, so one anchored
     pattern reads all three shapes, and the sign is the first bracket or sign mark in its match. No text matches two
     of the shapes, so engines that take the longest match and engines that take the first alternative agree. The
-    sign pattern spells every character as itself, in a bracket expression where it is `(`, `-`, `.` or whitespace:
-    a POSIX bracket expression (Snowflake) reads a backslash as itself, Spark reads backslash escapes in string
-    literals, and Java reads `[[:space:]]` as the characters of `:space:`. concat() joins sign and number rather
-    than `||`, whose Databend rendering drops literal_binds; Postgres' concat() skips a NULL where the others return
-    one, and nullif() turns its '' back into NULL.
+    patterns write `(`, `.`, a minus and whitespace inside bracket expressions as themselves, and no bracket
+    expression holds a backslash: a POSIX bracket expression (Snowflake) reads one as itself, Spark reads backslash
+    escapes in string literals, and Java reads `[[:space:]]` as the characters of `:space:`. concat() joins sign and
+    number rather than `||`, whose Databend rendering drops literal_binds; Postgres' concat() skips a NULL where the
+    others return one, and nullif() turns its '' back into NULL.
 
     Args:
         text: the value to read.
@@ -1044,20 +1044,21 @@ def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], 
         replace_every: the arguments after the replacement that make the dialect's regexp_replace replace every match.
     """
     as_text = func.cast(text, sqlalchemy.Text)
+    minus = '\u2212'
     padding = '[ \t\n\x0b\x0c\r\x85\xa0\u2007\u2028\u2029\u202f]*'
     sign_span = first_match(as_text, '|'.join((
         f'^{padding}[(][^()A-DF-Za-df-z]*[0-9][^()A-DF-Za-df-z]*[)]{padding}$',
-        '^[^0-9A-Za-z()+\u2212-]*[+\u2212-][^0-9A-Za-z]*[0-9.]',
-        f'^[^A-Za-z()+\u2212-]*[0-9][^A-Za-z()+\u2212-]*[\u2212-]{padding}$',
+        f'^[^0-9A-Za-z()+{minus}-]*[+{minus}-][^0-9A-Za-z]*[0-9.]',
+        f'^[^A-Za-z()+{minus}-]*[0-9][^A-Za-z()+{minus}-]*[{minus}-]{padding}$',
     )))
     sign = sqlalchemy.case(
-        {'(': '-', '-': '-', '\u2212': '-', '+': '+'},
-        value=func.substr(func.regexp_replace(sign_span, '[^(+\u2212-]', '', *replace_every), 1, 1),
+        {'(': '-', '-': '-', minus: '-', '+': '+'},
+        value=func.substr(func.regexp_replace(sign_span, f'[^(+{minus}-]', '', *replace_every), 1, 1),
         else_='',
     )
     unsigned = func.coalesce(
-        first_match(as_text, r'(\d+\.?\d*[Ee][+\-]?\d+)'),
-        func.regexp_replace(as_text, r'[^0-9\.]+', '', *replace_every),
+        func.replace(first_match(as_text, rf'(\d+\.?\d*[Ee][+{minus}-]?\d+)'), minus, '-'),
+        func.regexp_replace(as_text, '[^0-9.]+', '', *replace_every),
     )
     return func.nullif(func.concat(sign, unsigned), '')
 
