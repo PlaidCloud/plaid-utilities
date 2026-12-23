@@ -5,6 +5,7 @@ import datetime
 import decimal
 import importlib
 import sys
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -89,6 +90,15 @@ def test_text_as_object_keeps_nan_in_a_column_that_is_already_object():
 
 
 def test_a_text_table_labels_and_prints_text_as_text():
-    table = data_helpers.get_text_table(pd.DataFrame({'code': ['0004', 'b'], 'n': [1, 2]}))
+    table = data_helpers.get_text_table(pd.DataFrame({'code': ['0004', None], 'n': [1, 2]}))
     assert 'code::str' in table
     assert '0004' in table
+    assert 'None' in table and 'nan' not in table
+
+
+def test_a_worksheet_takes_text_with_a_leading_quote_so_that_excel_keeps_its_zeros():
+    sheet = mock.MagicMock()
+    with mock.patch.object(data_helpers, '_get_wb'), mock.patch.object(data_helpers, '_set_wb_visibility'), \
+            mock.patch.object(data_helpers, '_get_sheet', return_value=sheet):
+        data_helpers.to_xl(pd.DataFrame({'code': ['0004', None]}), book='book.xlsx')
+    assert list(sheet.range.return_value.options.return_value.value['code']) == ["'0004", "'None"]

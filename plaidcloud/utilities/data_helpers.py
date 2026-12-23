@@ -9,6 +9,7 @@ import math
 import os
 import platform
 import re
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -84,19 +85,23 @@ def is_text_dtype(dtype: object) -> bool:
     return str(dtype) in ('object', 'str')
 
 
-def text_as_object(df: pd.DataFrame) -> pd.DataFrame:
-    """`df` with each column of text as pandas 2 holds it: `object`, and None where text is missing.
+def hold_text_as_object(df: pd.DataFrame) -> None:
+    """Changes each column of text in `df`, in place, to what pandas 2 holds: `object`, and None where text is missing.
 
-    pandas 3 holds text as `str`, where a missing value is nan. A frame without such a column is returned as it is, which
-    is every frame on pandas 2. Columns are set by position because names can repeat.
+    pandas 3 holds text as `str`, where a missing value is nan. No column is `str` on pandas 2. Columns are set by position
+    because names can repeat.
     """
-    positions = [position for position, dtype in enumerate(df.dtypes) if str(dtype) == 'str']
-    if not positions:
-        return df
-    df = df.copy()
-    for position in positions:
-        cells = df.iloc[:, position].astype(object)
-        df.isetitem(position, cells.where(cells.notna(), None))
+    for position, dtype in enumerate(df.dtypes):
+        if str(dtype) == 'str':
+            cells = df.iloc[:, position].astype(object)
+            df.isetitem(position, cells.where(cells.notna(), None))
+
+
+def text_as_object(df: pd.DataFrame) -> pd.DataFrame:
+    """`df` as `hold_text_as_object` leaves it: a copy where that changes a column, and otherwise `df` itself."""
+    if any(str(dtype) == 'str' for dtype in df.dtypes):
+        df = df.copy()
+        hold_text_as_object(df)
     return df
 
 
@@ -392,7 +397,8 @@ def inspect(input_frame, nrows=10, title='table', types=True, print_out=True):
     return get_text_table(input_frame, nrows, title, types, print_out)
 
 
-def get_text_table(df, nrows=10, title='table', types=True, print_out=False):
+def get_text_table(df: pd.DataFrame, nrows: int | None = 10, title: str = 'table', types: bool = True,
+                   print_out: bool = False) -> str | None:
     """Creates a printed text table of a dataframe (or eventually other table-structured input).
 
     Accepts a pandas data frame and returns a print-friendly table.
@@ -424,7 +430,7 @@ def get_text_table(df, nrows=10, title='table', types=True, print_out=False):
     frame_length = len(df)
     frame_width = len(df.columns)
 
-    input_frame = df.copy(deep=True)
+    input_frame = text_as_object(df.copy(deep=True))
 
     if nrows is not None:
         input_frame = input_frame[:nrows] # do this early on, so we don't cast_as_foo() on stuff that we don't need.
@@ -606,14 +612,14 @@ def _set_wb_visibility(wb, visibility):
         wb.app.screen_updating = True
 
 
-def to_xl(df_source,
-          nrows=None,
-          wb=None,
-          book=None,
-          sheet="RAW DATA",
-          autofit=True,
-          show_index=False,
-          silent=False):
+def to_xl(df_source: pd.DataFrame,
+          nrows: int | None = None,
+          wb: Any = None,
+          book: str | None = None,
+          sheet: str = "RAW DATA",
+          autofit: bool = True,
+          show_index: bool = False,
+          silent: bool = False) -> str | None:
     """
     writes a given data frame to Excel.  expecting one of wb/book, but not both
     input: df (type:Pandas dataframe)
@@ -628,7 +634,7 @@ def to_xl(df_source,
     """
 
     # MUST do this, otherwise, the source df itself is modified, and buggered up with preceding ' on strings.
-    df = df_source.copy(deep=True)
+    df = text_as_object(df_source.copy(deep=True))
 
     if nrows is not None:
         df = df[:nrows]

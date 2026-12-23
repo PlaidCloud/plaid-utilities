@@ -189,6 +189,28 @@ def test_a_target_column_of_another_type_takes_what_a_rule_writes(held, written,
     assert mapped['value'].dtype == dtype
 
 
+@pytest.mark.parametrize('condition', ['region.str.startswith("n")', 'not region.str.startswith("n")'])
+def test_a_text_condition_that_does_not_say_what_missing_text_is_cannot_run(condition):
+    with pytest.raises((ValueError, TypeError)):
+        apply_rules_raising(sales_frame(), pd.DataFrame({'condition': [condition], 'value': ['hit']}))
+
+
+@pytest.mark.parametrize('held, written, dtype', [
+    ('int8', 1000, 'int16'), ('int8', 1000.0, 'int16'), ('int8', 0.5, 'float64'), ('uint8', -1, 'int16'), ('int32', 2**40, 'int64'), ('int8', np.nan, 'float64'),
+])
+def test_a_small_number_column_grows_only_as_far_as_a_rule_needs(held, written, dtype):
+    target = pd.Series([1, 2, 3, 4], dtype=held)
+    mapped, _ = apply_rules_raising(sales_frame().assign(value=target), pd.DataFrame({'condition': ['region == "north"'], 'value': [written]}))
+    assert mapped['value'].dtype == dtype
+    assert rows(mapped[['value']]) == [(0, None if pd.isna(written) else written), (1, 2), (2, 3), (3, 4)]
+
+
+@pytest.mark.parametrize('held, dtype', [(['a', 'b', 'a', 'b'], 'category'), ([1, 2, 3, 4], 'Int64'), ([True, False, True, False], 'boolean')])
+def test_a_column_of_a_fixed_kind_refuses_what_it_cannot_hold(held, dtype):
+    with pytest.raises(TypeError):
+        apply_rules_raising(sales_frame().assign(value=pd.Series(held, dtype=dtype)), rule_table())
+
+
 @pytest.mark.parametrize('blank', [None, '', np.nan, 'nan'])
 def test_a_rule_without_a_condition_takes_every_record_left(blank):
     mapped, _ = apply_rules_raising(sales_frame(), rule_table(condition=['region == "north"', blank]))
@@ -209,9 +231,13 @@ def test_a_rule_without_a_condition_takes_every_record_left(blank):
     ('region < "p"', [0, 3]),
     ('region.str.upper() == "NORTH"', [0]),
     ('region.str.contains("o", na=False)', [0, 1]),
+    ('region.str.isupper() == False', [0, 1, 3]),
+    ('region.eq(area)', [0, 2]),
+    ('region.ne(area)', [1, 3]),
 ])
 def test_a_condition_tells_missing_text_from_blank_text(condition, matched):
-    mapped, _ = apply_rules_raising(sales_frame(), pd.DataFrame({'condition': [condition], 'value': ['hit']}))
+    sales = sales_frame().assign(area=['north', 'x', None, 'y'])
+    mapped, _ = apply_rules_raising(sales, pd.DataFrame({'condition': [condition], 'value': ['hit']}))
     assert mapped.index[mapped['value'] == 'hit'].tolist() == matched
 
 
@@ -480,6 +506,22 @@ def test_summarize_counts_text_and_totals_numbers_with_missing_text_as_a_group()
     assert rows(frame_manager.summarize(sales, 'region', ['code', 'amount'])) == [(0, '', 1, 3), (1, 'n', 1, 5), (2, 's', 1, 2)]
 
 
+@pytest.mark.parametrize('keys, groups', [
+    ([1.0, None, 1.0], ['1.0', 'nan']),
+    (pd.to_datetime(['2026-01-01', None, '2026-01-01']), ['2026-01-01', 'NaT']),
+    (pd.Series([1, None, 1], dtype='Int64'), ['1', '<NA>']),
+])
+def test_summarize_keeps_the_rows_whose_key_is_missing_in_a_group_of_their_own(keys, groups):
+    summary = frame_manager.summarize(pd.DataFrame({'key': keys, 'amount': [1, 2, 3]}), 'key', 'amount')
+    assert dict(zip(summary['key'], summary['amount'])) == dict(zip(groups, [4, 2]))
+
+
+@pytest.mark.parametrize('spans', [pd.to_timedelta(['1 days', '2 days']), pd.to_datetime(['1970-01-02', '1970-01-03'])])
+def test_summarize_totals_times_in_nanoseconds(spans):
+    summary = frame_manager.summarize(pd.DataFrame({'key': ['a', 'a'], 'span': spans}), 'key', 'span')
+    assert list(summary['span']) == [3 * 24 * 60 * 60 * 10**9]
+
+
 @pytest.mark.parametrize('counts', [[1, 2], [1, None]])
 def test_a_table_result_holds_missing_text_as_none(counts):
     """With a missing whole number and without, because `table_result_to_df` has a second way to set the types."""
@@ -497,6 +539,13 @@ def allocated(**driver):
 @pytest.mark.parametrize('driver', [[1.0, 3.0, 2.0], [1, 3, 2]])
 def test_a_cost_is_split_by_its_drivers_and_one_without_a_driver_is_left_whole(driver):
     assert allocated(drv=driver) == [(0, 'A', 'q', 75.0, 1), (1, 'A', 'p', 25.0, 1), (2, 'B', 'p', 50.0, 1), (2, 'Z', None, 7.0, 0)]
+
+
+def test_a_cost_missing_its_key_is_left_whole_and_its_key_is_none():
+    drivers = pd.DataFrame({'cc': ['A'], 'prod': ['p'], 'drv': [1.0]})
+    costs = pd.DataFrame({'cc': ['A', None], 'cost': [100.0, 50.0]})
+    result = frame_manager.allocate(mock.Mock(), costs, drivers, 'cost', ['cc'], 'drv', ['prod'], ['cc'])
+    assert list(zip(result['cc'], result['cost'])) == [('A', 100.0), (None, 50.0)]
 
 
 def test_a_driver_missing_its_key_takes_no_share_of_a_cost():

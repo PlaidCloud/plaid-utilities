@@ -14,12 +14,13 @@ import traceback
 from collections.abc import Iterable
 from functools import wraps
 from io import BytesIO, StringIO
+from numbers import Integral, Real
 from typing import Any
 
 import numpy as np
 import orjson as json
 import pandas as pd
-from pandas.api.types import is_integer_dtype, is_string_dtype
+from pandas.api.types import is_bool_dtype, is_integer_dtype, is_numeric_dtype, is_string_dtype, is_unsigned_integer_dtype
 from pandas.core.computation.expr import PandasExprVisitor
 from pandas.core.computation.ops import LOCAL_TAG
 from plaidcloud.rpc import utc
@@ -57,7 +58,7 @@ class ContainerLogger(object):
 logger = ContainerLogger()
 
 
-def sql_from_dtype(dtype):
+def sql_from_dtype(dtype: Any) -> str:
     """Returns a sql datatype given a pandas datatype
 
     Args:
@@ -727,7 +728,7 @@ def load_typed_psv(infile, sep='|', **kwargs):
             #Otherwise leave it open, since this function didn't open it.
 
 
-def table_result_to_df(result):
+def table_result_to_df(result: dict[str, Any]) -> pd.DataFrame:
     """Converts a SQL result to a pandas dataframe
 
     Args:
@@ -1389,18 +1390,37 @@ def apply_rule(df: pd.DataFrame, rules: Iterable[dict], target_columns: list[str
     return df_final
 
 
+_FIXED_DTYPES = (pd.CategoricalDtype, pd.StringDtype, pd.ArrowDtype, pd.SparseDtype, pd.BooleanDtype,
+                 pd.Int8Dtype, pd.Int16Dtype, pd.Int32Dtype, pd.Int64Dtype, pd.UInt8Dtype, pd.UInt16Dtype,
+                 pd.UInt32Dtype, pd.UInt64Dtype, pd.Float32Dtype, pd.Float64Dtype)
+
+
 def _set_cells(df: pd.DataFrame, rows: list, column: str, value: Any) -> None:
     """Sets `column` of `rows`, first changing its dtype if it cannot hold `value`.
 
-    pandas 2 makes that change itself and pandas 3 refuses to, so this makes the same one: whole numbers become floats to
-    take a fraction, and every other column becomes `object`.
+    pandas 2 makes that change itself and pandas 3 refuses to, so this makes the same one. Both refuse for the dtypes in
+    `_FIXED_DTYPES`.
     """
     try:
         df.loc[rows, column] = value
     except TypeError:
-        takes_fraction = is_integer_dtype(df[column]) and isinstance(value, float)
-        df[column] = df[column].astype(float if takes_fraction else object)
+        if isinstance(df[column].dtype, _FIXED_DTYPES):
+            raise
+        df[column] = df[column].astype(_dtype_with_room_for(df[column].dtype, value))
         df.loc[rows, column] = value
+
+
+def _dtype_with_room_for(dtype: Any, value: Any) -> Any:
+    """The dtype pandas 2 gives a column of `dtype` that takes `value`: the smallest number type that holds both, or `object`.
+
+    NumPy gives a positive whole number an unsigned type, which beside a signed one is a size too large, so a signed column
+    is measured by the negative number that takes the same room."""
+    if not is_numeric_dtype(dtype) or is_bool_dtype(dtype) or isinstance(value, bool) or not isinstance(value, Real):
+        return object
+    if not isinstance(value, Integral) and not (is_integer_dtype(dtype) and float(value).is_integer()):
+        return np.result_type(dtype, np.float64)
+    whole = int(value)
+    return np.result_type(dtype, np.min_scalar_type(whole if is_unsigned_integer_dtype(dtype) else min(whole, ~whole)))
 
 
 def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[str] | None = None, include_once: bool = True,
@@ -1455,6 +1475,7 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
     for column in target_columns:
         if column not in df.columns:
             df[column] = ''
+    dh.hold_text_as_object(df)
 
     summary = []
     row_num = 0
@@ -2297,7 +2318,7 @@ def lookup(source_frame, lookup_frame, left_on, right_on=None, keep_columns=None
     return df
 
 
-def coalesce(first_col, *subsequent_cols, **kwargs):
+def coalesce(first_col: pd.Series, *subsequent_cols: pd.Series, **kwargs: Iterable) -> pd.Series:
 
     """Return the first non-null value for each row, from each column (Series).
     This emulates the common SQL function COALESCE efficiently in Pandas.
@@ -2316,6 +2337,9 @@ def coalesce(first_col, *subsequent_cols, **kwargs):
     must have the same type as the columns provided, lest numpy raises a
     TypeError. If no addition null values are provided (the default), the
     columns can be different types.
+
+    The result is of floats until a column brings anything else, and is then
+    `object`. pandas 2 makes that change itself and pandas 3 refuses to.
 
     Args:
         first_col (Series): An index to maintain in the result
@@ -2373,7 +2397,6 @@ def coalesce(first_col, *subsequent_cols, **kwargs):
         try:
             result.loc[fill] = col.loc[fill]  # pylint: disable=no-member
         except TypeError:
-            # pandas 2 made the result `object` when it took anything but numbers. pandas 3 leaves that to the caller.
             result = result.astype(object)
             result.loc[fill] = col.loc[fill]
 
@@ -2383,7 +2406,16 @@ def coalesce(first_col, *subsequent_cols, **kwargs):
     return result
 
 
-def summarize(df, group_by_columns, summarize_columns):
+def _as_group_names(cells: pd.Series) -> pd.Series:
+    """`cells` as text, a missing one as the name of its null (`nan`, `NaT`) so that its rows stay in a group.
+
+    pandas 2 does this in `astype(str)`, where pandas 3 keeps the cell missing."""
+    names = cells.astype(str).astype(object)
+    names[cells.isna()] = [str(cell) for cell in cells[cells.isna()]]
+    return names
+
+
+def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_columns: str | list[str]) -> pd.DataFrame:
     """Group and aggregate DataFrame based on parameters and data types.
 
     This is a wrapper function to df.groupby which supports a small subset
@@ -2411,7 +2443,7 @@ def summarize(df, group_by_columns, summarize_columns):
     except AssertionError:
         raise Exception('group_by_columns and summarize_columns cannot share '
                         'any columns.')
-    df = df[all_cols]
+    df = dh.text_as_object(df[all_cols])
 
     # Mike *slightly* disagrees with the way that Pandas handles groupby with
     # NaN values, so replace them with '' or 0 depending on the dtype. This
@@ -2426,8 +2458,10 @@ def summarize(df, group_by_columns, summarize_columns):
             if col in group_by_columns:
                 # All columns used in the groupby must be converted to string
                 # because of how this function is intended to be used.
-                df[col] = df[col].astype(str)
+                df[col] = _as_group_names(df[col])
             else:
+                if df[col].dtype.kind in 'mM':
+                    df[col] = df[col].dt.as_unit('ns')
                 df[col] = df[col].fillna(0)
                 try:
                     # Prefer int if it's possible to convert to it.
@@ -2532,15 +2566,15 @@ def get_formatted_number(val):
 
 
 def allocate(
-    logging,                     # pass in the logger we want to hit.
-    df_input,                     # input data frame
-    df_driver,                     # driver data frame
-    input_data,                 # Specify col(s) to allocate.
-    input_keys,                 # Specify input join columns.
-    driver_data,                 # Specify col with driver data.
-    driver_numerator_keys,        # Specify numerator join col(s).
-    driver_denominator_keys,    # Specify denominator join col(s).
-    ):
+    logging: Any,
+    df_input: pd.DataFrame,
+    df_driver: pd.DataFrame,
+    input_data: str | list[str],
+    input_keys: str | list[str],
+    driver_data: str,
+    driver_numerator_keys: str | list[str],
+    driver_denominator_keys: str | list[str],
+) -> pd.DataFrame:
     """Allocates a given set of input data based on a driver contained in a set of driver data, subject to
     limiting conditions. Expressed as hierarchy filters.
 
@@ -2559,7 +2593,8 @@ def allocate(
     df_driver.drop(columns=[
         col for col in df_driver.columns if col not in driver_numerator_keys + driver_denominator_keys + [driver_data]
     ], inplace=True)
-    df_driver = dh.text_as_object(df_driver)
+    dh.hold_text_as_object(df_driver)
+    dh.hold_text_as_object(df_input)
 
     #20180422 Make this more user-friendly.  #allocable needs to be added in if it's not already there.  It's *not* required in order to call the function.
     if 'allocable' not in df_input.columns:

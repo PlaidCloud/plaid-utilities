@@ -48,6 +48,12 @@ class TestPage(unittest.TestCase):
         with self.assertRaises(ValueError):
             t.page(n=0)
 
+    def test_missing_text_is_none(self):
+        t, conn = make_table()
+        conn.execute.return_value = [{'region': 'E'}, {'region': None}]
+        self.assertEqual(['E', None], list(t.page()['region']))
+        self.assertEqual(['E', None], list(t.aggregate(by=['region'], n=('id', 'count'))['region']))
+
     def test_unknown_sort_column_is_rejected(self):
         t, _ = make_table()
         with self.assertRaises(ValueError):

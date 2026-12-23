@@ -357,7 +357,7 @@ class Connection:
                 # import traceback
                 logger.warning('Failed to delete temporary file {}, {}.'.format(file_path, str(e)))
 
-    def _get_df_from_csv(self, file_path: str, columns=None, encoding='utf-8'):
+    def _get_df_from_csv(self, file_path: str, columns: Any = None, encoding: str = 'utf-8') -> pd.DataFrame:
         # TODO: Determine if converters are needed for various column types.
         # Examples:
         #   default null dates to a valid date (1900-01-01) for better parsing
@@ -428,7 +428,8 @@ class Connection:
 
         return df
 
-    def execute(self, query, params=None, return_df=False):
+    def execute(self, query: str | selectable.Select | sqlalchemy.Executable, params: dict | None = None,
+                return_df: bool = False) -> Any:
 
         if isinstance(query, str):
             query_string = query
