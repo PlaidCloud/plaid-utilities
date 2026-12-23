@@ -68,9 +68,9 @@ jobs:
           path: pytestresult.xml    # Path to test results
           reporter: java-junit      # Format of test results
           token: ${{ secrets.GITHUB_TOKEN }}
-  pandas-3:
+  pandas-2:
     if: ${{ !github.event.pull_request.draft }}
-    name: Tests on pandas 3
+    name: Tests on pandas 2.3
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -84,13 +84,11 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           version: "0.11.10"
-      # requirements.txt holds pandas below 3, which is what the job above tests and what ships. The override is
-      # the only way past that ceiling.
+      # requirements.txt allows both, so the job above installs pandas 3.
       - name: Install dependencies
         run: |
-          echo 'pandas>=3,<4' > "${RUNNER_TEMP}/pandas-3.txt"
-          uv pip install --system --overrides "${RUNNER_TEMP}/pandas-3.txt" -e .[test]
-          python -c 'import pandas; print(pandas.__version__); assert pandas.__version__.startswith("3.")'
+          uv pip install --system -e .[test] 'pandas<3'
+          python -c 'import pandas; print(pandas.__version__); assert pandas.__version__.startswith("2.3.")'
       - name: Perform Tests
         run: |
           pytest

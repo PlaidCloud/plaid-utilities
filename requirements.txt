@@ -1,6 +1,6 @@
 chardet
 numpy
-pandas<3.0.0
+pandas>=2.3,<4  # CI runs the tests on 2.3 and on 3
 plaidcloud-rpc>=1.33.3  # 1.33.3 takes the `str` pandas 3 calls text; before 1.33.0 it pulls the vulnerable orjson back in
 PyYAML
 requests
