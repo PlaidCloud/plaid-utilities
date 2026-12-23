@@ -1,7 +1,7 @@
 """What rules, lookups and saves give today, which must not depend on the pandas installed.
 
 pandas 3 renames the dtype of a text column, reads a missing text value back as `nan`, and keeps times in microseconds.
-So these compare values, nulls, the order of rows and what reaches the warehouse, never a dtype or which null it is.
+So these compare values, nulls, the order of rows and what reaches the warehouse, and seldom a dtype or which null it is.
 """
 
 from datetime import datetime
@@ -12,10 +12,8 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
-from plaidcloud.rpc.type_conversion import UnsupportedDtype
 
 from plaidcloud.utilities import frame_manager
-from plaidcloud.utilities.tests.pandas_3 import fails_on_pandas_3
 from plaidcloud.utilities.tests.test_query import make_connection, make_mock_rpc
 
 
@@ -133,11 +131,14 @@ def test_rule_details_without_a_rule_id_column_hold_the_index_of_the_record():
     assert rows(mapped[['rule_number', 'rule_id']]) == [(0, '0', 0), (1, '', 1), (2, '1', 2), (3, '', 3)]
 
 
-@pytest.mark.parametrize('options, rule_ids', [({'rule_id_column': 'id'}, ['A', 'B', 'B']), ({}, [0, 0, 2])])
-@fails_on_pandas_3('the index of the record is written into a text column', TypeError)
-def test_rule_details_when_a_record_can_take_every_rule(options, rule_ids):
+@pytest.mark.parametrize('ids, options, rule_ids', [
+    (['A', 'B'], {'rule_id_column': 'id'}, ['A', 'B', 'B']),
+    ([7, 8], {'rule_id_column': 'id'}, [7, 8, 8]),
+    (['A', 'B'], {}, [0, 0, 2]),
+])
+def test_rule_details_when_a_record_can_take_every_rule(ids, options, rule_ids):
     """`rule_number` is then the index of the record, not of the rule. This is what it does today."""
-    mapped, _ = apply_rules_raising(sales_frame(), rule_table(id=['A', 'B']), include_once=False, show_rules=True, **options)
+    mapped, _ = apply_rules_raising(sales_frame(), rule_table(id=ids), include_once=False, show_rules=True, **options)
     assert rows(mapped[['rule_number', 'rule', 'value']]) == [(0, 0, '', 'N'), (0, 0, '', 'big'), (2, 2, '', 'big')]
     assert list(mapped['rule_id']) == rule_ids
 
@@ -154,23 +155,38 @@ def test_a_target_column_the_source_has_keeps_its_values_where_no_rule_matches()
     assert rows(mapped[['value']]) == [(0, 'N'), (1, None), (2, 'big'), (3, 'd')]
 
 
-@pytest.mark.parametrize('blank', [
-    '',
-    'None',
-    'nan',
-    pytest.param(None, marks=fails_on_pandas_3('a missing rule value is no longer None, so it is written as a null',
-                                               AssertionError)),
-])
+@pytest.mark.parametrize('blank', ['', 'None', 'nan', None])
 def test_a_rule_without_a_value_leaves_the_target_blank(blank):
     mapped, summary = apply_rules_raising(sales_frame(), rule_table(value=['N', blank]))
     assert rows(mapped[['value']]) == [(0, 'N'), (1, ''), (2, ''), (3, '')]
     assert list(summary['matched_records']) == [1, 1, 2]
 
 
-@fails_on_pandas_3('a number is written into a text column', TypeError)
 def test_a_rule_can_write_a_number():
     mapped, _ = apply_rules_raising(sales_frame(), rule_table(value=[1, 2]))
     assert rows(mapped[['value']]) == [(0, 1), (1, ''), (2, 2), (3, '')]
+
+
+def test_a_rule_missing_its_number_writes_a_null():
+    mapped, _ = apply_rules_raising(sales_frame(), rule_table(value=[1, None]))
+    assert rows(mapped[['value']]) == [(0, 1), (1, ''), (2, None), (3, '')]
+
+
+@pytest.mark.parametrize('include_once', [True, False])
+@pytest.mark.parametrize('held, written, dtype', [
+    ([1.5, 2.5, 3.5, 4.5], 'N', object),
+    ([1, 2, 3, 4], 'N', object),
+    ([1, 2, 3, 4], 2.5, float),
+    ([1, 2, 3, 4], 9, int),
+    ([True, False, True, False], 9, object),
+    (['a', 'b', 'c', 'd'], 9, object),
+])
+def test_a_target_column_of_another_type_takes_what_a_rule_writes(held, written, dtype, include_once):
+    rules = pd.DataFrame({'condition': ['region == "north"', 'region == "south"'], 'value': [written, written]})
+    mapped, _ = apply_rules_raising(sales_frame().assign(value=held), rules, include_once=include_once)
+    assert list(mapped['value'])[:2] == [written, written]
+    assert list(mapped['value'])[2:] == (held[2:] if include_once else [])
+    assert mapped['value'].dtype == dtype
 
 
 @pytest.mark.parametrize('blank', [None, '', np.nan, 'nan'])
@@ -309,9 +325,9 @@ def test_lookup_can_match_two_columns_to_one_key():
     assert rows(found) == [(0, 'a', 'a', 'A'), (1, 'a', 'b', None), (2, None, None, 'missing')]
 
 
-@fails_on_pandas_3('a text column holds one kind of null, so the two missing keys are one', AssertionError)
 def test_lookup_repeats_a_record_when_its_missing_key_is_looked_up_as_both_none_and_nan():
-    lookup_frame = pd.DataFrame({'code': ['a', None, np.nan], 'name': ['A', 'none', 'nan']})
+    """Only a column held as `object` can hold both. Text is held as `object` on pandas 2, unasked."""
+    lookup_frame = pd.DataFrame({'code': pd.Series(['a', None, np.nan], dtype=object), 'name': ['A', 'none', 'nan']})
     found = frame_manager.lookup(orders_frame()[['code']][:2], lookup_frame, 'code')
     assert rows(found) == [(0, 'a', 'A'), (1, None, 'none'), (2, None, 'nan')]
 
@@ -344,9 +360,9 @@ def test_distinct_on_several_columns_takes_none_and_nan_for_one_value():
     assert rows(unique) == [(0, None, 1)]
 
 
-@fails_on_pandas_3('a text column holds one kind of null', AssertionError)
 def test_distinct_on_one_column_takes_none_and_nan_for_two_values():
-    unique = frame_manager.distinct(pd.DataFrame({'code': ['a', None, np.nan]}))
+    """Only a column held as `object` can hold both. Text is held as `object` on pandas 2, unasked."""
+    unique = frame_manager.distinct(pd.DataFrame({'code': pd.Series(['a', None, np.nan], dtype=object)}))
     assert rows(unique) == [(0, 'a'), (1, None), (2, None)]
 
 
@@ -451,10 +467,39 @@ def test_save_without_a_connection_or_a_configuration_returns_false():
     (pd.to_datetime(['2026-01-01 10:20:30', None]), ['c::timestamp', '2026-01-01 10:20:30', '""']),
     (pd.to_timedelta(['1 days', None]), ['c::interval', '1 days', '""']),
 ])
-@fails_on_pandas_3('times and durations in microseconds are refused as undeclared dtypes', UnsupportedDtype)
 def test_a_typed_psv_keeps_times_and_durations(values, written):
     file = StringIO()
     frame_manager.save_typed_psv(pd.DataFrame({'c': values}), file)
     assert file.getvalue().splitlines() == written
     file.seek(0)
     assert rows(frame_manager.load_typed_psv(file)) == [(0, values[0]), (1, None)]
+
+
+def test_summarize_counts_text_and_totals_numbers_with_missing_text_as_a_group():
+    sales = pd.DataFrame({'region': ['n', 's', None, 'n'], 'code': ['1', '2', '3', '1'], 'amount': [1, 2, 3, 4]})
+    assert rows(frame_manager.summarize(sales, 'region', ['code', 'amount'])) == [(0, '', 1, 3), (1, 'n', 1, 5), (2, 's', 1, 2)]
+
+
+@pytest.mark.parametrize('counts', [[1, 2], [1, None]])
+def test_a_table_result_holds_missing_text_as_none(counts):
+    """With a missing whole number and without, because `table_result_to_df` has a second way to set the types."""
+    result = {'meta': [{'id': 'city', 'dtype': 'text'}, {'id': 'n', 'dtype': 'integer'}], 'data': list(zip(['x', None], counts))}
+    assert list(frame_manager.table_result_to_df(result)['city']) == ['x', None]
+
+
+def allocated(**driver):
+    drivers = pd.DataFrame({'cc': ['A', 'A', 'B'], 'prod': ['p', 'q', 'p'], 'drv': [1.0, 3.0, 2.0]} | driver)
+    costs = pd.DataFrame({'cc': ['A', 'B', 'Z'], 'cost': [100.0, 50.0, 7.0]})
+    result = frame_manager.allocate(mock.Mock(), costs, drivers, 'cost', ['cc'], 'drv', ['prod'], ['cc'])
+    return rows(result[['cc', 'prod', 'cost', 'alloc_status']])
+
+
+@pytest.mark.parametrize('driver', [[1.0, 3.0, 2.0], [1, 3, 2]])
+def test_a_cost_is_split_by_its_drivers_and_one_without_a_driver_is_left_whole(driver):
+    assert allocated(drv=driver) == [(0, 'A', 'q', 75.0, 1), (1, 'A', 'p', 25.0, 1), (2, 'B', 'p', 50.0, 1), (2, 'Z', None, 7.0, 0)]
+
+
+def test_a_driver_missing_its_key_takes_no_share_of_a_cost():
+    """This is what it does today. A driver whose key is blank text takes its share."""
+    assert allocated(prod=['p', None, 'p'])[:2] == [(0, 'A', 'p', 100.0, 1), (1, 'B', 'p', 50.0, 1)]
+    assert allocated(prod=['p', '', 'p'])[:2] == [(0, 'A', '', 75.0, 1), (1, 'A', 'p', 25.0, 1)]

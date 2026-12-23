@@ -15,7 +15,6 @@ from toolz.functoolz import identity as ident
 from plaidcloud.utilities import sql_expression as se
 from plaidcloud.utilities.analyze_table import compiled as _compiled
 from plaidcloud.utilities.frame_join_multi_validator import TYPE_AGNOSTIC_AGGS
-from plaidcloud.utilities.tests.pandas_3 import fails_on_pandas_3
 
 __author__ = "Adams Tower"
 __copyright__ = "© Copyright 2009-2023, Tartan Solutions, Inc"
@@ -3020,7 +3019,6 @@ class TestApplyRulesIterations(TestSQLExpression):
                 self.assertEqual(self.pandas_rows(df_rules), self.sql_rows(df_rules))
 
     @unittest.skipUnless(importlib.util.find_spec('duckdb'), 'duckdb not installed')
-    @fails_on_pandas_3('a missing rule value is no longer None, which neither engine expects', sqlalchemy.exc.CompileError)
     def test_a_rule_holding_null_leaves_the_column_null(self):
         """The one place several iterations do not match pandas, pinned rather than fixed.
 

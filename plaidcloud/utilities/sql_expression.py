@@ -2474,8 +2474,11 @@ def apply_rules(source_query: sqlalchemy.Select, df_rules: 'pandas.DataFrame', r
             sqlalchemy.Selectable: cte of the rules
             sqlalchemy.Selectable: SQLAlchemy query to apply the rules
     """
+    # imports pandas, which the rest of this module does without
+    from plaidcloud.utilities.data_helpers import text_as_object
+
     target_columns = target_columns or ['value']
-    df_rules = df_rules.reset_index(drop=True)
+    df_rules = text_as_object(df_rules.reset_index(drop=True))
     df_rules['rule_number'] = df_rules.index
     if iteration_column not in df_rules.columns:
         df_rules[iteration_column] = 1

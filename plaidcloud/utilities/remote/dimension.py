@@ -10,6 +10,8 @@ import uuid
 import pandas as pd
 import numpy as np
 
+from plaidcloud.utilities.data_helpers import text_as_object
+
 __author__ = 'Dave Parsons'
 __copyright__ = 'Copyright 2010-2022, Tartan Solutions, Inc'
 __credits__ = ['Dave Parsons']
@@ -2415,8 +2417,9 @@ class Dimension:
         return pd.read_json(io.StringIO(json_df), orient='table', precise_float=True)
 
     @staticmethod
-    def _encode_dataframe(df: pd.DataFrame):
-        return df.to_json(orient='table', index=False)
+    def _encode_dataframe(df: pd.DataFrame) -> str:
+        """`df` as table JSON, naming no pandas 3 dtype: pandas 2 reads a missing value of a `str` column as the text 'None'."""
+        return text_as_object(df).to_json(orient='table', index=False)
 
     # --------------------------------------------------------------------------------------------------
     # ==== RECURSIVE METHODS ===========================================================================

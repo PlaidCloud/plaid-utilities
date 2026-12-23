@@ -7,7 +7,6 @@ import uuid
 from typing import Any, NamedTuple, overload
 from urllib.parse import urlparse, urlunparse
 
-import numpy as np
 import pandas as pd
 import requests
 import sqlalchemy
@@ -416,9 +415,9 @@ class Connection:
             )
             nan_overrides = {}
 
-            # Create a list of string (object) columns and NaN override for each ('').
+            # Create a list of string columns and NaN override for each ('').
             for col in df.columns:
-                if df[col].dtype == np.dtype('object'):
+                if dh.is_text_dtype(df[col].dtype):
                     nan_overrides[col] = ''
 
             df = df.fillna(value=nan_overrides)  # pylint: disable=no-member
@@ -442,8 +441,7 @@ class Connection:
 
         if return_df:
             if isinstance(result, list):
-                df = pd.DataFrame(result)
-                return dh.clean_frame(df)
+                return dh.clean_frame(dh.text_as_object(pd.DataFrame(result)))
             else:
                 return None
         else:

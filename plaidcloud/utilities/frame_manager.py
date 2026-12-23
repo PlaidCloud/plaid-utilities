@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 import orjson as json
 import pandas as pd
-from pandas.api.types import is_string_dtype
+from pandas.api.types import is_integer_dtype, is_string_dtype
 from pandas.core.computation.expr import PandasExprVisitor
 from pandas.core.computation.ops import LOCAL_TAG
 from plaidcloud.rpc import utc
@@ -95,6 +95,7 @@ def sql_from_dtype(dtype):
         's128': 'text',
         's256': 'text',
         'object': 'text',
+        'str': 'text',
         's512': 'text',
         's1024': 'text',
         'text': 'text',
@@ -115,11 +116,15 @@ def sql_from_dtype(dtype):
         'bigserial': 'bigserial',
         'datetime64[s]': 'timestamp',  # This may have to cover all datettimes
         'datetime64[d]': 'timestamp',
+        'datetime64[ms]': 'timestamp',
+        'datetime64[us]': 'timestamp',
         'datetime64[ns]': 'timestamp',
         'timestamp': 'timestamp',
         'timestamp without time zone': 'timestamp',
         'timedelta64[s]': 'interval',  # This may have to cover all timedeltas
         'timedelta64[d]': 'interval',
+        'timedelta64[ms]': 'interval',
+        'timedelta64[us]': 'interval',
         'timedelta64[ns]': 'interval',
         'interval': 'interval',
         'date': 'date',
@@ -740,7 +745,7 @@ def table_result_to_df(result):
         for m in meta
     }
 
-    df = pd.DataFrame.from_records(data, columns=columns)
+    df = dh.text_as_object(pd.DataFrame.from_records(data, columns=columns))
 
     try:
         typed_df = df.astype(dtype=dtypes)
@@ -1384,6 +1389,20 @@ def apply_rule(df: pd.DataFrame, rules: Iterable[dict], target_columns: list[str
     return df_final
 
 
+def _set_cells(df: pd.DataFrame, rows: list, column: str, value: Any) -> None:
+    """Sets `column` of `rows`, first changing its dtype if it cannot hold `value`.
+
+    pandas 2 makes that change itself and pandas 3 refuses to, so this makes the same one: whole numbers become floats to
+    take a fraction, and every other column becomes `object`.
+    """
+    try:
+        df.loc[rows, column] = value
+    except TypeError:
+        takes_fraction = is_integer_dtype(df[column]) and isinstance(value, float)
+        df[column] = df[column].astype(float if takes_fraction else object)
+        df.loc[rows, column] = value
+
+
 def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[str] | None = None, include_once: bool = True,
                 show_rules: bool = False, verbose: bool = True, unmatched_rule: str = 'UNMATCHED',
                 condition_column: str = 'condition', iteration_column: str = 'iteration', rule_id_column: str | None = None,
@@ -1418,7 +1437,7 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
             have been applied by then.
     """
     target_columns = target_columns or ['value']
-    df_rules = df_rules.reset_index(drop=True)
+    df_rules = dh.text_as_object(df_rules.reset_index(drop=True))
     if len(df_rules):
         rule_ids = df_rules[rule_id_column] if rule_id_column in df_rules else df_rules.index
         _check_rules(zip(rule_ids, df_rules[condition_column]))
@@ -1489,13 +1508,13 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
                             if rule_id_column:
                                 df.loc[list(df_subset.index), 'rule_id'] = list(map(write_rule_id, df.loc[list(df_subset.index), 'rule_id']))
                         else:
-                            df_subset.loc[list(df_subset.index), 'rule_number'] = df_subset.index
+                            _set_cells(df_subset, list(df_subset.index), 'rule_number', df_subset.index)
                             # df_subset.loc[list(df_subset.index), 'rule'] = rule[condition_column]
                             # Set this to empty string.  Waaaaaay to much data being generated.
                             df_subset.loc[list(df_subset.index), 'rule'] = ''
 
                             if rule_id_column:
-                                df_subset.loc[list(df_subset.index), 'rule_id'] = rule[rule_id_column]
+                                _set_cells(df_subset, list(df_subset.index), 'rule_id', rule[rule_id_column])
                 except Exception as e:
                     if raise_exceptions and isinstance(e, (RecursionError, SyntaxError)):
                         raise _unreadable_rule(rule.get(rule_id_column, index), rule[condition_column], e) from e
@@ -1515,9 +1534,9 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
             for column in target_columns:
                 if rule[column] not in ['nan', '', 'None', None]:
                     if include_once is True:
-                        df.loc[list(df_subset.index), column] = rule[column]
+                        _set_cells(df, list(df_subset.index), column, rule[column])
                     else:
-                        df_subset.loc[list(df_subset.index), column] = rule[column]
+                        _set_cells(df_subset, list(df_subset.index), column, rule[column])
             # The way we're doing this allows multiple matches if include_once is False.
             # Future: MAY be a reason to allow first-in wins or last-in wins, or ALL win.
             # MIKE look here.
@@ -2351,7 +2370,12 @@ def coalesce(first_col, *subsequent_cols, **kwargs):
                                 .format(other_null_val, col.dtype))  # pylint: disable=no-member
 
         fill = to_fill & fill_with
-        result.loc[fill] = col.loc[fill]  # pylint: disable=no-member
+        try:
+            result.loc[fill] = col.loc[fill]  # pylint: disable=no-member
+        except TypeError:
+            # pandas 2 made the result `object` when it took anything but numbers. pandas 3 leaves that to the caller.
+            result = result.astype(object)
+            result.loc[fill] = col.loc[fill]
 
         # Set the old index back in place as to not modify any args.
         col.index = old_col_index
@@ -2394,7 +2418,7 @@ def summarize(df, group_by_columns, summarize_columns):
     # includes both the groupby columns and the aggregation columns.
     agg_map = {}
     for col, col_dtype in df.dtypes.items():
-        if col_dtype == np.dtype(object):
+        if dh.is_text_dtype(col_dtype):
             df[col] = df[col].fillna('')
             if col in summarize_columns:
                 agg_map[col] = pd.Series.nunique
@@ -2411,7 +2435,7 @@ def summarize(df, group_by_columns, summarize_columns):
                 except ValueError:
                     # It can't be converted to int. Let it be.
                     pass
-                agg_map[col] = np.sum
+                agg_map[col] = 'sum'
 
     return df.groupby(group_by_columns).agg(agg_map).reset_index()
 
@@ -2535,6 +2559,7 @@ def allocate(
     df_driver.drop(columns=[
         col for col in df_driver.columns if col not in driver_numerator_keys + driver_denominator_keys + [driver_data]
     ], inplace=True)
+    df_driver = dh.text_as_object(df_driver)
 
     #20180422 Make this more user-friendly.  #allocable needs to be added in if it's not already there.  It's *not* required in order to call the function.
     if 'allocable' not in df_input.columns:

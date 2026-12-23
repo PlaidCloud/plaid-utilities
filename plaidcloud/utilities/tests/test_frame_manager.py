@@ -18,7 +18,7 @@ from plaidcloud.rpc.type_conversion import DTYPES, UnsupportedDtype
 from plaidcloud.utilities import frame_manager
 from plaidcloud.utilities.frame_manager import coalesce
 from plaidcloud.utilities.sql_expression import SQLExpressionError
-from plaidcloud.utilities.tests.pandas_3 import dtype_name, fails_on_pandas_3
+from plaidcloud.utilities.tests.pandas_3 import dtype_name
 from plaidcloud.utilities.tests.test_query import make_connection, make_mock_rpc
 
 __author__ = "Andrew Hodgson"
@@ -338,7 +338,6 @@ class TestFrameManager(unittest.TestCase):
         with self.assertRaises(UnsupportedDtype):
             frame_manager.converter_from_sql('bogus')
 
-    @fails_on_pandas_3('a text column is refused as an undeclared dtype', UnsupportedDtype)
     def test_typed_psv_round_trips(self):
         df = pd.DataFrame({'Name': ['a', 'b'], 'Points': [1.5, 2.5], 'Age': [30, 40]})
         buf = StringIO()
@@ -522,9 +521,6 @@ class TestFrameManager(unittest.TestCase):
         del self.df6
 
 
-cannot_fill_text_on_pandas_3 = fails_on_pandas_3('text is written into the column of floats the result starts as', TypeError)
-
-
 class TestCoalesce(unittest.TestCase):
     def setUp(self):
         self.reference_data = {
@@ -538,7 +534,6 @@ class TestCoalesce(unittest.TestCase):
             'three': [nan, nan, nan, 3, 3]
         }
 
-    @cannot_fill_text_on_pandas_3
     def test_string_columns(self):
         """Test the basic case with strings."""
 
@@ -576,7 +571,6 @@ class TestCoalesce(unittest.TestCase):
             self.assertTrue((result.fillna('nan') == col.fillna('nan')).all())
             self.assertTrue((result.index == col.index).all())
 
-    @cannot_fill_text_on_pandas_3
     def test_value_preservation(self):
         """Make sure valid values aren't overwritten by nulls."""
 
@@ -605,7 +599,6 @@ class TestCoalesce(unittest.TestCase):
             .all()
         )
 
-    @cannot_fill_text_on_pandas_3
     def test_index_mismatch(self):
         """Indexes can be different as long as they're the same length.
         The returned Series will have an index matching the first column's."""
@@ -640,7 +633,6 @@ class TestCoalesce(unittest.TestCase):
         with self.assertRaises(Exception):
             result = coalesce(a, too_long)
 
-    @cannot_fill_text_on_pandas_3
     def test_cross_type_comparison(self):
         """Cross type comparison is allowed in the standard use case."""
 
@@ -653,7 +645,6 @@ class TestCoalesce(unittest.TestCase):
             .all()
         )
 
-    @cannot_fill_text_on_pandas_3
     def test_consider_null(self):
         """Test the optional keyword argument test_consider_null."""
 
@@ -672,6 +663,22 @@ class TestCoalesce(unittest.TestCase):
             (result == pd.Series(['c', 'cc', 'ccc', 'cccc', 'ccccc']))
             .all()
         )
+
+    def test_what_is_not_a_number_is_kept_as_it_is(self):
+        early, late = pd.Timestamp('2025-01-01'), pd.Timestamp('2026-01-01')
+        for first, second, expected in (
+            ([early, None], [late, late], [early, late]),
+            ([True, False], [False, False], [True, False]),
+            (['a', None], [3, 4], ['a', 4]),
+        ):
+            with self.subTest(expected=expected):
+                result = coalesce(pd.Series(first), pd.Series(second))
+                self.assertEqual(expected, list(result))
+                self.assertEqual(object, result.dtype)
+
+    def test_nothing_but_missing_values_stays_missing(self):
+        result = coalesce(pd.Series([None, None]), pd.Series([None, None]))
+        self.assertEqual([True, True], list(result.isna()))
 
     @pytest.mark.skipif(pd.__version__ >= '0.24', reason='Pandas v0.24+ allows this comparison')
     def test_consider_null_cross_type(self):

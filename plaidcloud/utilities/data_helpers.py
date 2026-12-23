@@ -79,6 +79,27 @@ def suppress_non_unicode(dirty_string):
     return '' .join([i if ord(i) < 128 else ' ' for i in dirty_string])
 
 
+def is_text_dtype(dtype: object) -> bool:
+    """Whether pandas gives this dtype to a column of text: `object` on pandas 2, `str` on pandas 3."""
+    return str(dtype) in ('object', 'str')
+
+
+def text_as_object(df: pd.DataFrame) -> pd.DataFrame:
+    """`df` with each column of text as pandas 2 holds it: `object`, and None where text is missing.
+
+    pandas 3 holds text as `str`, where a missing value is nan. A frame without such a column is returned as it is, which
+    is every frame on pandas 2. Columns are set by position because names can repeat.
+    """
+    positions = [position for position, dtype in enumerate(df.dtypes) if str(dtype) == 'str']
+    if not positions:
+        return df
+    df = df.copy()
+    for position in positions:
+        cells = df.iloc[:, position].astype(object)
+        df.isetitem(position, cells.where(cells.notna(), None))
+    return df
+
+
 def clean_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Decodes the UTF-8 `bytes` cells of `df` to text, in place, and returns `df`.
 
@@ -411,7 +432,7 @@ def get_text_table(df, nrows=10, title='table', types=True, print_out=False):
     col_types = ['i']  # inbound tables has an index of type int.
     for i in input_frame.columns:
         cur_type = input_frame[i].dtype
-        if cur_type == object:
+        if is_text_dtype(cur_type):
             col_types.append('t')
         elif 'int' in str(cur_type):
             # facepalm. Hey, it works, and with all flavors of int.
@@ -424,7 +445,7 @@ def get_text_table(df, nrows=10, title='table', types=True, print_out=False):
     if types is True:
         for i in input_frame.columns:
             cur_type = input_frame[i].dtype
-            if cur_type == object:
+            if is_text_dtype(cur_type):
                 input_frame.rename(columns={input_frame[i].name : input_frame[i].name + '::str'}, inplace=True)
             elif 'int' in str(cur_type):
                 input_frame.rename(columns={input_frame[i].name : input_frame[i].name + '::int'}, inplace=True)
@@ -643,7 +664,7 @@ def to_xl(df_source,
 
         for col in df.columns:
             cur_type = df[col].dtype
-            if cur_type == object:
+            if is_text_dtype(cur_type):
                 # This will force strings w/ numeric-only chars to go to Excel as strings. 0004 = '0004', not 4.
                 df[col] = list(map(force_text, df[col]))
 

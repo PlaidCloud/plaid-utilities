@@ -72,3 +72,23 @@ def test_clean_frame_keeps_the_columns_of_an_empty_frame(columns):
     cleaned = data_helpers.clean_frame(pd.DataFrame(columns=columns))
     assert cleaned.empty
     assert list(cleaned.columns) == columns
+
+
+def test_text_as_object_holds_missing_text_as_none_and_leaves_other_columns():
+    df = pd.DataFrame([['a', 1.5, None], [None, None, 'b']], columns=['x', 'n', 'x'], index=[5, 5])
+    held = data_helpers.text_as_object(df)
+    assert list(held.columns) == ['x', 'n', 'x']
+    assert list(held.dtypes) == [object, float, object]
+    assert [list(held.iloc[:, position]) for position in (0, 2)] == [['a', None], [None, 'b']]
+    assert list(held.index) == [5, 5]
+
+
+def test_text_as_object_keeps_nan_in_a_column_that_is_already_object():
+    df = pd.DataFrame({'mixed': pd.Series(['a', None, np.nan], dtype=object)})
+    assert data_helpers.text_as_object(df) is df
+
+
+def test_a_text_table_labels_and_prints_text_as_text():
+    table = data_helpers.get_text_table(pd.DataFrame({'code': ['0004', 'b'], 'n': [1, 2]}))
+    assert 'code::str' in table
+    assert '0004' in table

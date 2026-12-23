@@ -1,6 +1,7 @@
 """What the remote dimension client puts on the wire, against a recording stand-in for the RPC surface."""
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from plaidcloud.utilities.remote.dimension import MAIN, Dimension, Dimensions
@@ -53,6 +54,16 @@ def test_a_call_with_no_wrapper_passes_through_and_returns_the_answer():
 
     assert dim.some_new_rpc(node='Q1') == ['Year']
     assert rpc.calls[-1] == ('some_new_rpc', {'project_id': 'proj', 'name': 'periods', 'node': 'Q1'})
+
+
+def test_a_frame_is_sent_as_the_same_json_from_any_pandas():
+    """A server on pandas 2 reads a missing value of a column declared `str`, as pandas 3 would declare it, as the text 'None'."""
+    sent = Dimension._encode_dataframe(pd.DataFrame({'node': ['Q1', None], 'size': [1.5, None]}))
+
+    assert sent == (
+        '{"schema":{"fields":[{"name":"node","type":"string"},{"name":"size","type":"number"}],"pandas_version":"1.4.0"},'
+        '"data":[{"node":"Q1","size":1.5},{"node":null,"size":null}]}'
+    )
 
 
 def test_a_private_attribute_is_not_an_rpc():
