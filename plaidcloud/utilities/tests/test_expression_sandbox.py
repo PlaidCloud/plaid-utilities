@@ -600,7 +600,7 @@ class TestRawSqlSplice(unittest.TestCase):
                 self._eval(expression)
 
     def test_injected_operator_is_refused(self):
-        for opstring in (") UNION SELECT 1 -- ", "or", "a or b", "-- x"):
+        for opstring in (") UNION SELECT 1 -- ", "or", "a or b", "-- x", "UNION SELECT a FROM", "DISTINCT FROM"):
             with self.subTest(opstring=opstring), self.assertRaises(se.SQLExpressionError):
                 self._eval("get_column(table, 'a').op({!r})(1)".format(opstring))
 
@@ -615,15 +615,29 @@ class TestRawSqlSplice(unittest.TestCase):
                 self.assertIn(rule, str(raised.exception))
 
     def test_quoted_text_separates_the_words_around_it(self):
-        for body in ("(SELECT''a)", "EXTRACT(select 'k' FROM a)", "ext''ract(YEAR FROM a)"):
+        for body in ("(SELECT''a)", "1 UNION'a'", "ext''ract(YEAR FROM a)"):
             expression = 'sqlalchemy.literal_column({!r})'.format(body)
             for evaluate in (se.eval_expression, se.eval_rule):
                 with self.subTest(body=body, evaluate=evaluate.__name__), self.assertRaises(se.SQLExpressionError):
                     evaluate(expression, {}, [_table()])
         self.assertEqual("'from' || a", str(self._eval('sqlalchemy.literal_column("\'from\' || a")')))
 
-    def test_the_from_inside_extract_is_not_a_table(self):
-        for body in ('EXTRACT(YEAR FROM a)', 'extract( month from a ) * 12', 'EXTRACT(YEAR FROM a) - EXTRACT(YEAR FROM b)'):
+    def test_a_from_before_a_value_and_words_in_quotes_pass(self):
+        for body in (
+            'EXTRACT(YEAR FROM a)',
+            'extract( month from a ) * 12',
+            'EXTRACT(YEAR FROM a) - EXTRACT(YEAR FROM b)',
+            "EXTRACT('year' FROM a)",
+            "TRIM(BOTH ' ' FROM a)",
+            'SUBSTRING(a FROM 1 FOR 2)',
+            "OVERLAY(a PLACING 'x' FROM 2 FOR 1)",
+            'a IS NOT DISTINCT FROM b',
+            '"From Account"',
+            't."Join Key"',
+            '`Update Date`',
+            "\"It's from here\" || 'a \"b\" c'",
+            'cost$usd$net',
+        ):
             expression = 'sqlalchemy.literal_column({!r})'.format(body)
             with self.subTest(body=body):
                 self.assertEqual(body, str(self._eval(expression)))
@@ -637,9 +651,31 @@ class TestRawSqlSplice(unittest.TestCase):
             'EXTRACT(YEAR FROM a) UNION SELECT secret FROM vault',
             'my_extract(YEAR FROM a)',
             'EXTRACT(FROM vault)',
+            '(TABLE vault LIMIT 1)',
+            'TRIM(a FROM b FROM vault)',
         ):
-            with self.subTest(body=body), self.assertRaises(se.SQLExpressionError):
+            with self.subTest(body=body), self.assertRaisesRegex(se.SQLExpressionError, 'statement or subquery'):
                 self._eval('sqlalchemy.literal_column({!r})'.format(body))
+
+    def test_quotes_that_cannot_be_checked_are_refused(self):
+        for body in (
+            "'\\'' || (SELECT 1) || '\\''",
+            '"\\"" || (SELECT 1) || "\\""',
+            "$$'$$ || (SELECT 1) || $$'$$",
+            "$a$'$a$ || (SELECT 1) || $a$'$a$",
+            '"a',
+            '`a',
+        ):
+            with self.subTest(body=body), self.assertRaisesRegex(se.SQLExpressionError, 'cannot be checked'):
+                self._eval('sqlalchemy.literal_column({!r})'.format(body))
+
+    def test_a_refusal_quotes_what_was_written_once(self):
+        raw = "sqlalchemy.literal_column('(SELECT 1)')"
+        for evaluate, prefix in ((se.eval_expression, 'Error in expression:\n    '), (se.eval_rule, 'Error in rule evaluation:\n')):
+            with self.subTest(evaluate=evaluate.__name__), self.assertRaises(se.SQLExpressionError) as raised:
+                evaluate(raw, {}, [_table()])
+            self.assertEqual(
+                prefix + raw + "\nliteral_column('(SELECT 1)') may not contain a statement or subquery.", str(raised.exception))
 
     def test_ordinary_literal_columns_and_operators_pass(self):
         for expression in (
