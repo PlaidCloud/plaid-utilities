@@ -1897,8 +1897,7 @@ class Dimension:
         df.drop_duplicates(inplace=True)
 
         # Tidy up data by converting to empty strings
-        df = df.replace(r'^\s*$', '', regex=True).replace('None', '')
-        df.fillna('', inplace=True)
+        df = df.replace(r'^\s*$', '', regex=True).replace('None', '').infer_objects().fillna('')
 
         # Do we have a hierarchy column?
         if hierarchy in df.columns:
@@ -2022,7 +2021,7 @@ class Dimension:
             raise Exception(f'Values column {values} does not exist')
 
         # Remove any duplicate rows, coping with lists
-        df = df.loc[df.astype(str).drop_duplicates().index]
+        df = self._without_repeated_rows(df)
 
         if USE_DATAFRAME_LOADING:
             json_df = self._encode_dataframe(df)
@@ -2078,7 +2077,7 @@ class Dimension:
             raise Exception(f'Values column {values} does not exist')
 
         # Remove any duplicate rows, coping with lists
-        df = df.loc[df.astype(str).drop_duplicates().index]
+        df = self._without_repeated_rows(df)
 
         if USE_DATAFRAME_LOADING:
             json_df = self._encode_dataframe(df)
@@ -2134,7 +2133,7 @@ class Dimension:
             raise Exception(f'Values column {values} does not exist')
 
         # Remove any duplicate rows, coping with lists
-        df = df.loc[df.astype(str).drop_duplicates().index]
+        df = self._without_repeated_rows(df)
 
         if USE_DATAFRAME_LOADING:
             json_df = self._encode_dataframe(df)
@@ -2412,6 +2411,11 @@ class Dimension:
     # --------------------------------------------------------------------------------------------------
     # ==== DATAFRAME RPC METHODS  ======================================================================
     # --------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _without_repeated_rows(df: pd.DataFrame) -> pd.DataFrame:
+        """`df` without its repeated rows, compared as text because a cell can be a list, and a missing cell as the name of its null."""
+        return df.loc[text_as_object(df).map(str).drop_duplicates().index]
+
     @staticmethod
     def _decode_dataframe(json_df) -> pd.DataFrame:
         return pd.read_json(io.StringIO(json_df), orient='table', precise_float=True)

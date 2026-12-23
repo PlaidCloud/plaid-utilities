@@ -92,8 +92,8 @@ def _is_pandas_3_text(dtype: Any) -> bool:
 def hold_text_as_object(df: pd.DataFrame) -> None:
     """Changes each column of text in `df`, in place, to what pandas 2 holds: `object`, and None where text is missing.
 
-    pandas 3 holds text as `str`, where a missing value is nan. No column is `str` on pandas 2. A categorical column stays
-    one, with its categories as `object`. Columns are set by position because names can repeat.
+    pandas 3 holds text as `str`, where a missing value is nan. pandas 2 does so only if its option `future.infer_string` is
+    on. A categorical column stays one, with its categories as `object`. Columns are set by position because names can repeat.
     """
     for position, dtype in enumerate(df.dtypes):
         if _is_pandas_3_text(dtype):
@@ -627,7 +627,7 @@ def to_xl(df_source: pd.DataFrame,
           sheet: str = "RAW DATA",
           autofit: bool = True,
           show_index: bool = False,
-          silent: bool = False) -> str | None:
+          silent: bool = False) -> str:
     """
     writes a given data frame to Excel.  expecting one of wb/book, but not both
     input: df (type:Pandas dataframe)

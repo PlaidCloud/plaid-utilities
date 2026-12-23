@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from plaidcloud.utilities import frame_manager
+from plaidcloud.utilities.tests.pandas_3 import ON_PANDAS_3, dtype_name
 from plaidcloud.utilities.tests.test_query import make_connection, make_mock_rpc
 
 
@@ -218,10 +219,12 @@ def test_a_single_rule_tells_missing_text_from_blank_text(condition, matched):
 
 @pytest.mark.parametrize('held, written, dtype', [
     ('int8', 1000, 'int16'), ('int8', 1000.0, 'int16'), ('int8', 0.5, 'float64'), ('uint8', -1, 'int16'), ('int32', 2**40, 'int64'), ('int8', np.nan, 'float64'),
+    ('int8', np.float32(0.5), 'float32'), ('int8', 1 + 2j, 'complex128'),
 ])
 def test_a_small_number_column_grows_only_as_far_as_a_rule_needs(held, written, dtype):
     target = pd.Series([1, 2, 3, 4], dtype=held)
-    mapped, _ = apply_rules_raising(sales_frame().assign(value=target), pd.DataFrame({'condition': ['region == "north"'], 'value': [written]}))
+    rules = pd.DataFrame({'condition': ['region == "north"'], 'value': pd.Series([written], dtype=object)})
+    mapped, _ = apply_rules_raising(sales_frame().assign(value=target), rules)
     assert mapped['value'].dtype == dtype
     assert rows(mapped[['value']]) == [(0, None if pd.isna(written) else written), (1, 2), (2, 3), (3, 4)]
 
@@ -550,15 +553,49 @@ def test_summarize_names_a_categorical_key_and_drops_a_missing_time(keys, groups
 
 
 @pytest.mark.parametrize('spans', [pd.to_timedelta(['1 days', '2 days']), pd.to_datetime(['1970-01-02', '1970-01-03'])])
-def test_summarize_totals_times_in_nanoseconds_unless_the_caller_chose_seconds(spans):
-    frame = pd.DataFrame({'key': ['a', 'a'], 'span': spans, 'seconds': spans.as_unit('s')})
-    summary = frame_manager.summarize(frame, 'key', ['span', 'seconds'])
-    assert (list(summary['span']), list(summary['seconds'])) == ([3 * 24 * 60 * 60 * 10**9], [3 * 24 * 60 * 60])
+def test_summarize_totals_times_in_nanoseconds_whatever_unit_they_are_held_in(spans):
+    units = ['s', 'ms', 'us', 'ns']
+    frame = pd.DataFrame({'key': ['a', 'a'], 'as_read': spans} | {unit: spans.as_unit(unit) for unit in units})
+    summary = frame_manager.summarize(frame, 'key', ['as_read', *units])
+    assert rows(summary) == [(0, 'a', *[3 * 24 * 60 * 60 * 10**9] * 5)]
 
 
-def test_summarize_takes_a_time_too_far_off_for_nanoseconds():
+def test_summarize_leaves_a_time_too_far_off_for_nanoseconds_in_its_own_unit():
+    far_off = pd.Series(np.array(['3000-01-01'], dtype='datetime64[s]'))
+    summary = frame_manager.summarize(pd.DataFrame({'key': ['a'], 'at': far_off}), 'key', 'at')
+    assert rows(summary) == [(0, 'a', 32_503_680_000)]
+
+
+def test_summarize_reads_a_date_too_far_off_for_pandas_2():
+    """pandas 2.3 holds it as a Python date, which is counted. pandas 3 holds it in microseconds, which are totalled."""
     summary = frame_manager.summarize(pd.DataFrame({'key': ['a'], 'at': [datetime(3000, 1, 1)]}), 'key', 'at')
-    assert list(summary['key']) == ['a']
+    assert rows(summary) == [(0, 'a', 32_503_680_000_000_000 if ON_PANDAS_3 else 1)]
+
+
+@pytest.mark.parametrize('new_values, dtype', [
+    ({'bought': 1, 'sold': -1}, 'int64'),
+    ({'bought': 1.5, 'sold': np.nan}, 'float64'),
+    ({'bought': True, 'sold': False}, 'bool'),
+    ({'bought': pd.Timestamp('2026-01-01'), 'sold': pd.NaT}, 'datetime64[ns]'),
+    ({'bought': 1}, 'object'),
+    ({'bought': 'b'}, 'object'),
+    ({'bought': None}, 'object'),
+])
+def test_replace_gives_a_column_the_dtype_of_what_it_now_holds(new_values, dtype):
+    trades = pd.DataFrame({'side': ['bought', 'sold'], 'note': ['bought', None]})
+    one_column = frame_manager.replace_column(trades, 'side', new_values)
+    every_column = frame_manager.replace(trades, new_values)
+
+    expected = [None if pd.isna(new_values.get(side, side)) else new_values.get(side, side) for side in trades['side']]
+    assert [side for _, side in rows(one_column[['side']])] == [side for _, side in rows(every_column[['side']])] == expected
+    assert dtype_name(one_column['side']) == dtype_name(every_column['side']) == dtype
+    assert list(one_column['note'])[:1] == ['bought']
+
+
+def test_replace_reads_the_other_values_of_the_column_it_was_asked_about_only():
+    held_as_objects = pd.DataFrame({'asked': [1, 2], 'not_asked': [1, 2], 'only_nones': [1, 2]}, dtype=object)
+    replaced = frame_manager.replace(held_as_objects, {'asked': {'bought': 0}, 'only_nones': {'bought': None}})
+    assert [dtype_name(replaced[name]) for name in replaced] == ['int64', 'object', 'object']
 
 
 @pytest.mark.parametrize('counts', [[1, 2], [1, None]])

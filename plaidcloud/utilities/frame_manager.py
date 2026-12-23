@@ -3,6 +3,7 @@
 # vim: set filetype=python:
 
 import ast
+import contextlib
 import csv
 import datetime
 import math
@@ -14,13 +15,12 @@ import traceback
 from collections.abc import Iterable
 from functools import wraps
 from io import BytesIO, StringIO
-from numbers import Integral, Real
 from typing import Any
 
 import numpy as np
 import orjson as json
 import pandas as pd
-from pandas.api.types import is_bool_dtype, is_integer_dtype, is_numeric_dtype, is_string_dtype, is_unsigned_integer_dtype
+from pandas.api.types import is_string_dtype
 from pandas.core.computation.expr import PandasExprVisitor
 from pandas.core.computation.ops import LOCAL_TAG
 from plaidcloud.rpc import utc
@@ -1392,37 +1392,19 @@ def apply_rule(df: pd.DataFrame, rules: Iterable[dict], target_columns: list[str
     return df_final
 
 
-_FIXED_DTYPES = (pd.CategoricalDtype, pd.StringDtype, pd.ArrowDtype, pd.SparseDtype, pd.BooleanDtype,
-                 pd.Int8Dtype, pd.Int16Dtype, pd.Int32Dtype, pd.Int64Dtype, pd.UInt8Dtype, pd.UInt16Dtype,
-                 pd.UInt32Dtype, pd.UInt64Dtype, pd.Float32Dtype, pd.Float64Dtype)
-
-
 def _set_cells(df: pd.DataFrame, rows: list, column: str, value: Any) -> None:
     """Sets `column` of `rows`, first changing its dtype if it cannot hold `value`.
 
-    pandas 2 makes that change itself and pandas 3 refuses to, so this makes the same one. Both refuse for the dtypes in
-    `_FIXED_DTYPES`.
+    pandas 2 makes that change itself. pandas 3 refuses to here, but still makes it in `mask`, so that names the dtype. Both
+    refuse for a categorical or nullable column, and for `string`, which `mask` would change.
     """
     try:
         df.loc[rows, column] = value
     except TypeError:
-        if isinstance(df[column].dtype, _FIXED_DTYPES):
+        if isinstance(df[column].dtype, pd.StringDtype):
             raise
-        df[column] = df[column].astype(_dtype_with_room_for(df[column].dtype, value))
+        df[column] = df[column].astype(df[column].mask(df.index.isin(rows), value).dtype)
         df.loc[rows, column] = value
-
-
-def _dtype_with_room_for(dtype: Any, value: Any) -> Any:
-    """The dtype pandas 2 gives a column of `dtype` that takes `value`: the smallest number type that holds both, or `object`.
-
-    NumPy gives a positive whole number an unsigned type, which beside a signed one is a size too large, so a signed column
-    is measured by the negative number that takes the same room."""
-    if not is_numeric_dtype(dtype) or is_bool_dtype(dtype) or isinstance(value, bool) or not isinstance(value, Real):
-        return object
-    if not isinstance(value, Integral) and not (is_integer_dtype(dtype) and float(value).is_integer()):
-        return np.result_type(dtype, np.float64)
-    whole = int(value)
-    return np.result_type(dtype, np.min_scalar_type(whole if is_unsigned_integer_dtype(dtype) else min(whole, ~whole)))
 
 
 def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[str] | None = None, include_once: bool = True,
@@ -1784,7 +1766,7 @@ def sort(df, sort_columns, sort_directions=True):
     return df.sort_values(sort_columns, ascending=sort_directions)
 
 
-def replace_column(df, column, replace_dict):
+def replace_column(df: pd.DataFrame, column: str, replace_dict: dict) -> pd.DataFrame:
     """cdystonia2.treat.replace({'a':{'Placebo': 0, '5000U': 1, '10000U': 2}})
 
     Args:
@@ -1796,11 +1778,14 @@ def replace_column(df, column, replace_dict):
         `pandas.dataframe`: `df` with the values replaced
     """
 
-    return df.replace({column: replace_dict})
+    return replace(df, {column: replace_dict})
 
 
-def replace(df, replace_dict):
+def replace(df: pd.DataFrame, replace_dict: dict) -> pd.DataFrame:
     """Replaces values in columns based on a dict
+
+    A column of text that holds only numbers, flags or times afterwards gets their dtype, unless every new value is None.
+    pandas 2 does that itself and pandas 3 does not.
 
     Args:
         df (`pandas.DataFrame`): The dataframe to replace values in
@@ -1810,8 +1795,17 @@ def replace(df, replace_dict):
                 'column_a': {'$': '', ',':''},
                 'column_b': {'bought': 1, 'sold': -1}
             }
+            or a dict of the values to replace in every column.
     """
-    return df.replace(replace_dict)
+    replaced = df.replace(replace_dict)
+    by_column = any(isinstance(new, dict) for new in replace_dict.values())
+    for position, column in enumerate(replaced.columns):
+        new_values = replace_dict.get(column, {}) if by_column else replace_dict
+        if dh.is_text_dtype(replaced.dtypes.iloc[position]) and any(new is not None for new in new_values.values()):
+            cells = replaced.iloc[:, position].infer_objects()
+            if not dh.is_text_dtype(cells.dtype):
+                replaced.isetitem(position, cells)
+    return replaced
 
 
 def reindex(df, columns):
@@ -2340,8 +2334,8 @@ def coalesce(first_col: pd.Series, *subsequent_cols: pd.Series, **kwargs: Iterab
     TypeError. If no addition null values are provided (the default), the
     columns can be different types.
 
-    The result is of floats until a column brings anything else, and is then
-    `object`. pandas 2 makes that change itself and pandas 3 refuses to.
+    The result is of floats until a column brings anything that is not a number,
+    and is then `object`. pandas 2 makes that change itself and pandas 3 refuses to.
 
     Args:
         first_col (Series): An index to maintain in the result
@@ -2424,20 +2418,6 @@ def _as_group_names(cells: pd.Series) -> pd.Series:
     return names
 
 
-_UNIT_OF_TIMES_READ = pd.Series([datetime.timedelta()]).dt.unit
-
-
-def _in_nanoseconds_if_read_by_pandas(times: pd.Series) -> pd.Series:
-    """`times` in nanoseconds if they are in the unit pandas picks for itself, which is microseconds on pandas 3, so that a
-    total is the number it is on pandas 2. Times in any other unit, or too far off for nanoseconds, are left as they are."""
-    if times.dt.unit != _UNIT_OF_TIMES_READ:
-        return times
-    try:
-        return times.dt.as_unit('ns')
-    except (pd.errors.OutOfBoundsDatetime, pd.errors.OutOfBoundsTimedelta):
-        return times
-
-
 def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_columns: str | list[str]) -> pd.DataFrame:
     """Group and aggregate DataFrame based on parameters and data types.
 
@@ -2446,6 +2426,8 @@ def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_col
     can be used to group by columns and aggregated in two different modes based
     on the data types of the aggregation columns: numeric columns are only
     summed, and object columns are only aggregated by count of unique items.
+    Times and durations are totalled in nanoseconds, whatever unit they are held
+    in, unless one is too far off for nanoseconds.
 
     Args:
         df (`pandas.DataFrame`): The DataFrame to summarize
@@ -2466,7 +2448,7 @@ def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_col
     except AssertionError:
         raise Exception('group_by_columns and summarize_columns cannot share '
                         'any columns.')
-    df = dh.text_as_object(df[all_cols])
+    df = df[all_cols]
 
     # Mike *slightly* disagrees with the way that Pandas handles groupby with
     # NaN values, so replace them with '' or 0 depending on the dtype. This
@@ -2484,7 +2466,8 @@ def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_col
                 df[col] = _as_group_names(df[col])
             else:
                 if df[col].dtype.kind in 'mM':
-                    df[col] = _in_nanoseconds_if_read_by_pandas(df[col])
+                    with contextlib.suppress(pd.errors.OutOfBoundsDatetime, pd.errors.OutOfBoundsTimedelta):
+                        df[col] = df[col].dt.as_unit('ns')
                 df[col] = df[col].fillna(0)
                 try:
                     # Prefer int if it's possible to convert to it.
@@ -2595,8 +2578,8 @@ def allocate(
     input_data: str | list[str],
     input_keys: str | list[str],
     driver_data: str,
-    driver_numerator_keys: str | list[str],
-    driver_denominator_keys: str | list[str],
+    driver_numerator_keys: list[str],
+    driver_denominator_keys: list[str],
 ) -> pd.DataFrame:
     """Allocates a given set of input data based on a driver contained in a set of driver data, subject to
     limiting conditions. Expressed as hierarchy filters.
@@ -2608,8 +2591,8 @@ def allocate(
         input_data (str or list): column(s) of input data that should be allocated
         input_keys (str or list): column(s) in input data to be joined with driver data
         driver_data (str): column containing driver values
-        driver_numerator_keys (str or list): Driver data numerator join columns
-        driver_denominator_keys (str or list): Driver data denominator join columns
+        driver_numerator_keys (list): Driver data numerator join columns
+        driver_denominator_keys (list): Driver data denominator join columns
 
     """
     # Remove any unused columns from the driver data

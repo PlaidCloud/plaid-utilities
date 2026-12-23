@@ -426,7 +426,7 @@ class Connection:
             # No column information is available.  Blind dataframe creation with implicit guessing.
             df = pd.read_csv(file_path, encoding=encoding, keep_default_na=False)
 
-        return df
+        return dh.text_as_object(df)
 
     def execute(self, query: str | selectable.Select | sqlalchemy.Executable, params: dict | None = None,
                 return_df: bool = False) -> Any:

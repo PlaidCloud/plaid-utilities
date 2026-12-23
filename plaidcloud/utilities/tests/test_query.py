@@ -645,6 +645,7 @@ class TestGetDfFromCsv(unittest.TestCase):
             os.remove(path)
         self.assertEqual(list(df.columns), ['a', 'b'])
         self.assertEqual(df.iloc[0]['b'], 'hello')
+        self.assertEqual(df['b'].dtype, object)
 
     def test_typed_read_with_columns(self):
         path = self._write('i,b,s,dt\n3,t,hello,2024-01-01\n4,t,,2024-02-02\n')
