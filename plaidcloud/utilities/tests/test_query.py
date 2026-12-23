@@ -829,7 +829,7 @@ class TestExecute(unittest.TestCase):
         self.assertIsInstance(df, pd.DataFrame)
         self.assertEqual(list(df['a']), [1, 2])
 
-    @fails_on_pandas_3('a missing text value is returned as nan, not None')
+    @fails_on_pandas_3('a missing text value is returned as nan, not None', AssertionError)
     def test_execute_return_df_keeps_text_as_the_query_returned_it(self):
         rows = [
             {'city': 'East', 'note': None, 'n': 1},

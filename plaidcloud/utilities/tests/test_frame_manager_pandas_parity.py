@@ -1,17 +1,18 @@
-"""What rules, lookups and saves give, which must not depend on the pandas installed.
+"""What rules, lookups and saves give today, which must not depend on the pandas installed.
 
 pandas 3 renames the dtype of a text column, reads a missing text value back as `nan`, and keeps times in microseconds.
 So these compare values, nulls, the order of rows and what reaches the warehouse, never a dtype or which null it is.
 """
 
 from datetime import datetime, timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
 from unittest import mock
 
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
+from plaidcloud.rpc.type_conversion import UnsupportedDtype
 
 from plaidcloud.utilities import frame_manager
 from plaidcloud.utilities.tests.pandas_3 import fails_on_pandas_3
@@ -59,14 +60,26 @@ def test_a_record_takes_the_first_rule_it_matches(verbose):
 
 @pytest.mark.parametrize('verbose', [True, False])
 def test_a_record_can_take_every_rule_it_matches(verbose):
-    mapped, summary = apply_rules(rule_table(), include_once=False, verbose=verbose)
+    rules = rule_table(condition=['amount > 1', 'region == "north"'], value=['big', 'N'])
+    mapped, summary = apply_rules(rules, include_once=False, verbose=verbose)
     assert rows(mapped) == [
-        (0, 'north', 1.5, '', 'N'),
         (0, 'north', 1.5, '', 'big'),
         (2, None, 3.0, '', 'big'),
+        (0, 'north', 1.5, '', 'N'),
     ]
     assert rows(summary[['input_records', 'matched_records', 'rule']]) == [
-        (0, 4, 1, None), (1, 4, 2, None), (2, 3, 3, 'UNMATCHED')]
+        (0, 4, 2, None), (1, 4, 1, None), (2, 3, 3, 'UNMATCHED')]
+
+
+@pytest.mark.parametrize('include_once, columns_left', [
+    (True, ['region', 'amount', 'log', 'value']),
+    (False, ['region', 'amount', 'include', 'log', 'value']),
+])
+def test_rules_change_the_frame_they_are_given(include_once, columns_left):
+    source = sales()
+    mapped, _ = apply_rules(rule_table(), source, include_once=include_once)
+    assert (mapped is source) == include_once
+    assert list(source.columns) == columns_left
 
 
 def test_no_record_matching_any_rule_leaves_the_columns_and_no_rows():
@@ -89,7 +102,8 @@ def test_a_source_without_rows_stays_without_rows():
 
 
 def test_each_iteration_offers_every_record_again_in_iteration_order():
-    rules = rule_table(id=['A', 'B'], iteration=[2, 1])
+    """Iterations 8 and 1, because a set of small numbers is already in order unless one is a multiple of its size."""
+    rules = rule_table(id=['A', 'B'], iteration=[8, 1])
     mapped, summary = apply_rules(rules, show_rules=True, rule_id_column='id')
     assert rows(mapped[['rule_number', 'rule_id', 'value']]) == [
         (0, '1, 0', 'B, A', 'N'),
@@ -97,8 +111,16 @@ def test_each_iteration_offers_every_record_again_in_iteration_order():
         (2, '1', 'B', 'big'),
         (3, '', '', ''),
     ]
-    assert rows(summary[['iteration', 'input_records', 'matched_records']]) == [
-        (0, 1, 4, 2), (1, 1, 2, 2), (2, 2, 4, 1), (3, 2, 3, 3)]
+    assert rows(summary[['row_num', 'iteration', 'input_records', 'matched_records']]) == [
+        (0, 0, 1, 4, 2), (1, 1, 1, 2, 2), (2, 2, 8, 4, 1), (3, 3, 8, 3, 3)]
+
+
+def test_rules_are_read_from_the_named_columns_and_numbered_by_position():
+    rules = pd.DataFrame({'rule_text': ['region == "north"', 'amount > 1'], 'step': [8, 1], 'value': ['N', 'big']}, index=[7, 3])
+    mapped, summary = apply_rules(rules, condition_column='rule_text', iteration_column='step', show_rules=True)
+    assert rows(mapped[['rule_number', 'value']]) == [(0, '1, 0', 'N'), (1, '', ''), (2, '1', 'big'), (3, '', '')]
+    assert rows(summary[['step', 'rule_text', 'rule']]) == [
+        (0, 1, 'amount > 1', None), (1, 1, None, 'UNMATCHED'), (2, 8, 'region == "north"', None), (3, 8, None, 'UNMATCHED')]
 
 
 def test_rule_details_name_the_rule_a_record_took():
@@ -109,13 +131,15 @@ def test_rule_details_name_the_rule_a_record_took():
 
 
 def test_rule_details_without_a_rule_id_column_hold_the_index_of_the_record():
+    """Not a rule's id, as the name suggests. This is what it does today."""
     mapped, _ = apply_rules(rule_table(), show_rules=True)
     assert rows(mapped[['rule_number', 'rule_id']]) == [(0, '0', 0), (1, '', 1), (2, '1', 2), (3, '', 3)]
 
 
 @pytest.mark.parametrize('options, rule_ids', [({'rule_id_column': 'id'}, ['A', 'B', 'B']), ({}, [0, 0, 2])])
-@fails_on_pandas_3('the index of the record is written into a text column')
+@fails_on_pandas_3('the index of the record is written into a text column', TypeError)
 def test_rule_details_when_a_record_can_take_every_rule(options, rule_ids):
+    """`rule_number` is then the index of the record, not of the rule. This is what it does today."""
     mapped, _ = apply_rules(rule_table(id=['A', 'B']), include_once=False, show_rules=True, **options)
     assert rows(mapped[['rule_number', 'rule', 'value']]) == [(0, 0, '', 'N'), (0, 0, '', 'big'), (2, 2, '', 'big')]
     assert list(mapped['rule_id']) == rule_ids
@@ -137,7 +161,8 @@ def test_a_target_column_the_source_has_keeps_its_values_where_no_rule_matches()
     '',
     'None',
     'nan',
-    pytest.param(None, marks=fails_on_pandas_3('a missing rule value is no longer None, so it is written as a null')),
+    pytest.param(None, marks=fails_on_pandas_3('a missing rule value is no longer None, so it is written as a null',
+                                               AssertionError)),
 ])
 def test_a_rule_without_a_value_leaves_the_target_blank(blank):
     mapped, summary = apply_rules(rule_table(value=['N', blank]))
@@ -145,7 +170,7 @@ def test_a_rule_without_a_value_leaves_the_target_blank(blank):
     assert list(summary['matched_records']) == [1, 1, 2]
 
 
-@fails_on_pandas_3('a number is written into a text column')
+@fails_on_pandas_3('a number is written into a text column', TypeError)
 def test_a_rule_can_write_a_number():
     mapped, _ = apply_rules(rule_table(value=[1, 2]))
     assert rows(mapped[['value']]) == [(0, 1), (1, ''), (2, 2), (3, '')]
@@ -191,6 +216,11 @@ def test_a_rule_that_cannot_run_is_logged_and_passed_over(show_rules, logged):
     assert list(summary['matched_records']) == [0, 2, 2]
     logger.exception.assert_called_once_with(
         "EXCEPTION  (rule_num 0) missing == 1 error: name 'missing' is not defined")
+
+
+def test_every_rule_that_cannot_run_is_logged():
+    mapped, _ = apply_rules(rule_table(condition=['missing == 1', 'absent == 1']), show_rules=True, raise_exceptions=False, logger=mock.Mock())
+    assert set(mapped['log']) == {"<name 'absent' is not defined ::: <name 'missing' is not defined ::: >>"}
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +283,13 @@ def test_lookup_drops_the_looked_up_key_when_it_has_another_name(left_on, right_
     assert rows(found)[1:3] == [(1, None, 2, 'missing'), (2, '', 3, 'blank')]
 
 
+def test_lookup_on_several_columns_matches_them_all():
+    source = pd.DataFrame({'code': ['a', 'a', None], 'year': [2025, 2026, 2026]})
+    lookup_frame = pd.DataFrame({'code': ['a', 'a', None], 'year': [2026, 2025, 2026], 'name': ['new', 'old', 'missing']})
+    assert rows(frame_manager.lookup(source, lookup_frame, ['code', 'year'])) == [
+        (0, 'a', 2025, 'old'), (1, 'a', 2026, 'new'), (2, None, 2026, 'missing')]
+
+
 def test_lookup_drops_only_the_key_that_has_another_name():
     source = pd.DataFrame({'code': ['a', None], 'year': [2025, 2026]})
     lookup_frame = pd.DataFrame({'code': ['a', None], 'period': [2025, 2026], 'name': ['A', 'missing']})
@@ -277,7 +314,7 @@ def test_lookup_can_match_two_columns_to_one_key():
     assert rows(found) == [(0, 'a', 'a', 'A'), (1, 'a', 'b', None), (2, None, None, 'missing')]
 
 
-@fails_on_pandas_3('a text column holds one kind of null, so the two missing keys are one')
+@fails_on_pandas_3('a text column holds one kind of null, so the two missing keys are one', AssertionError)
 def test_lookup_repeats_a_record_when_its_missing_key_is_looked_up_as_both_none_and_nan():
     lookup_frame = pd.DataFrame({'code': ['a', None, np.nan], 'name': ['A', 'none', 'nan']})
     found = frame_manager.lookup(orders()[['code']][:2], lookup_frame, 'code')
@@ -312,7 +349,7 @@ def test_distinct_on_several_columns_takes_none_and_nan_for_one_value():
     assert rows(unique) == [(0, None, 1)]
 
 
-@fails_on_pandas_3('a text column holds one kind of null')
+@fails_on_pandas_3('a text column holds one kind of null', AssertionError)
 def test_distinct_on_one_column_takes_none_and_nan_for_two_values():
     unique = frame_manager.distinct(pd.DataFrame({'code': ['a', None, np.nan]}))
     assert rows(unique) == [(0, 'a'), (1, None), (2, None)]
@@ -332,6 +369,7 @@ class Warehouse:
 
     def __init__(self):
         self.rpc = make_mock_rpc()
+        self.rpc.analyze.table.table_meta.side_effect = lambda **_: self.created['columns']
         self.rpc.analyze.table.create_data_load.return_value = {'load_type': 'parquet', 'upload_path': 'staged'}
         self.connection = make_connection(rpc=self.rpc)
         self.connection._upload = self._keep_the_file
@@ -348,10 +386,10 @@ class Warehouse:
         return self.rpc.analyze.table.execute_data_load.call_args.kwargs
 
 
-COLUMN_DTYPES = {
-    'text': 'text', 'no_text': 'text', 'number': 'numeric', 'whole': 'bigint', 'whole_or_null': 'bigint',
-    'flag': 'boolean', 'moment': 'timestamp', 'took': 'interval',
-}
+COLUMN_DTYPES = [
+    ('text', 'text'), ('no_text', 'text'), ('number', 'numeric'), ('whole', 'bigint'), ('whole_or_null', 'bigint'),
+    ('flag', 'boolean'), ('moment', 'timestamp'), ('took', 'interval'),
+]
 
 
 def every_kind_of_column():
@@ -373,8 +411,9 @@ def test_save_creates_the_table_and_loads_every_value_and_null(append):
     frame_manager.save(every_kind_of_column(), '/reports/monthly', conn=warehouse.connection, append=append)
 
     assert (warehouse.created['path'], warehouse.created['name']) == ('/reports', 'monthly')
-    assert {column['id']: column['dtype'] for column in warehouse.created['columns']} == COLUMN_DTYPES
-    assert {column['id']: column['dtype'] for column in warehouse.load['meta']} == COLUMN_DTYPES
+    assert [(column['id'], column['dtype']) for column in warehouse.created['columns']] == COLUMN_DTYPES
+    assert [(column['id'], column['dtype']) for column in warehouse.load['meta']] == COLUMN_DTYPES
+    assert warehouse.load['append'] == append
     assert pq.read_table(warehouse.parquet).to_pydict() == {
         'text': ['a', None, '', 'nan'],
         'no_text': [None, None, None, None],
@@ -387,7 +426,7 @@ def test_save_creates_the_table_and_loads_every_value_and_null(append):
     }
 
 
-@fails_on_pandas_3('durations are stored in microseconds')
+@fails_on_pandas_3('durations are stored in microseconds', AssertionError)
 def test_save_stores_a_duration_in_nanoseconds():
     """Parquet has no duration type: the file holds a bare integer, and nothing in the column says what it counts."""
     warehouse = Warehouse()
@@ -395,16 +434,19 @@ def test_save_stores_a_duration_in_nanoseconds():
     assert pq.ParquetFile(warehouse.parquet).metadata.row_group(0).column(0).statistics.max_raw == 86_400_000_000_000
 
 
-@pytest.mark.parametrize('append', [False, True])
-def test_save_passes_on_how_to_load(append):
+@pytest.mark.parametrize('options, passed_on', [
+    ({}, {'append': False, 'chunk_size': 500000}),
+    ({'append': True, 'chunk_size': 10}, {'append': True, 'chunk_size': 10}),
+])
+def test_save_replaces_the_table_unless_told_to_append(options, passed_on):
     connection = make_connection()
     frame = every_kind_of_column()
     with mock.patch.object(connection, 'bulk_insert_dataframe') as bulk_insert:
-        frame_manager.save(frame, 'monthly', conn=connection, append=append, chunk_size=10)
+        frame_manager.save(frame, 'monthly', conn=connection, **options)
     table, loaded = bulk_insert.call_args.args
     assert table.id == 'analyzetable_newid'
     assert loaded is frame
-    assert bulk_insert.call_args.kwargs == {'append': append, 'chunk_size': 10}
+    assert bulk_insert.call_args.kwargs == passed_on
 
 
 def test_save_without_a_connection_uses_the_configured_project():
@@ -421,3 +463,16 @@ def test_save_without_a_connection_uses_the_configured_project():
 def test_save_without_a_connection_or_a_configuration_returns_false():
     with mock.patch.object(frame_manager, 'Connect', side_effect=FileNotFoundError('plaid.conf')):
         assert frame_manager.save(every_kind_of_column(), 'monthly') is False
+
+
+@pytest.mark.parametrize('values, written', [
+    (pd.to_datetime(['2026-01-01 10:20:30', None]), ['c::timestamp', '2026-01-01 10:20:30', '""']),
+    (pd.to_timedelta(['1 days', None]), ['c::interval', '1 days', '""']),
+])
+@fails_on_pandas_3('times and durations in microseconds are refused as undeclared dtypes', UnsupportedDtype)
+def test_a_typed_psv_keeps_times_and_durations(values, written):
+    file = StringIO()
+    frame_manager.save_typed_psv(pd.DataFrame({'c': values}), file)
+    assert file.getvalue().splitlines() == written
+    file.seek(0)
+    assert rows(frame_manager.load_typed_psv(file)) == [(0, values[0]), (1, None)]

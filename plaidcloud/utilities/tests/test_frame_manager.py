@@ -337,7 +337,7 @@ class TestFrameManager(unittest.TestCase):
         with self.assertRaises(UnsupportedDtype):
             frame_manager.converter_from_sql('bogus')
 
-    @fails_on_pandas_3('a text column is refused as an undeclared dtype')
+    @fails_on_pandas_3('a text column is refused as an undeclared dtype', UnsupportedDtype)
     def test_typed_psv_round_trips(self):
         df = pd.DataFrame({'Name': ['a', 'b'], 'Points': [1.5, 2.5], 'Age': [30, 40]})
         buf = StringIO()
@@ -521,7 +521,7 @@ class TestFrameManager(unittest.TestCase):
         del self.df6
 
 
-cannot_fill_text_on_pandas_3 = fails_on_pandas_3('text is written into the column of floats the result starts as')
+cannot_fill_text_on_pandas_3 = fails_on_pandas_3('text is written into the column of floats the result starts as', TypeError)
 
 
 class TestCoalesce(unittest.TestCase):
