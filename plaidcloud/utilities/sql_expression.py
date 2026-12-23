@@ -123,6 +123,10 @@ _FORMAT_METHODS = frozenset({'format', 'format_map'})
 # names, so — unlike _FORMAT_METHODS — there is no func.* exemption.
 _RAW_SQL_METHODS = frozenset({'prefix_with', 'suffix_with', 'with_hint', 'with_statement_hint'})
 
+_FUNCTION_GENERATOR = type(sqlalchemy.func)
+#: What `func.<name>` finds on the generator itself instead of building a SQL function of that name.
+_FUNCTION_GENERATOR_ATTRS = frozenset(name for name in dir(_FUNCTION_GENERATOR()) if not name.startswith('__'))
+
 
 def _attr_off_func(node):
     """True when the attribute is accessed directly off the ``func`` name."""
@@ -405,13 +409,20 @@ def _assert_safe_expression(source, safe_dict=None):
                     source, node.id
                 )
             )
+        if isinstance(node, ast.keyword) and (node.arg is None or node.arg.startswith('_')):
+            raise SQLExpressionError(
+                'Error in expression:\n    {}\nKeyword argument {!r} is not permitted.'.format(
+                    source, node.arg or '**'
+                )
+            )
         if isinstance(node, ast.Attribute):
+            is_generator_attr = node.attr in _FUNCTION_GENERATOR_ATTRS and _attr_root_name(node) in ('func', None)
             # Underscore attrs are the escape vector (__class__, __globals__,
             # _impl, ...); allow only a single-underscore SQL function off func
             # (Databend func._if) or a real underscore-led column off a table
             # alias (sc-23186). Dunders stay blocked either way — a column
             # named `__x` is reachable via get_column(table, '__x').
-            if node.attr.startswith('_') and not (
+            if is_generator_attr or node.attr.startswith('_') and not (
                 not node.attr.startswith('__')
                 and (_attr_off_func(node) or is_underscore_column(node))
             ):
@@ -1162,8 +1173,7 @@ def get_safe_dict(tables: list[sqlalchemy.Table], extra_keys: dict|None = None, 
         'false': False,
         'FALSE': False,
         'get_column': get_column,
-        # 'func': FuncPlus(),
-        'func': sqlalchemy.func,
+        'func': _FUNCTION_GENERATOR(),
         'value': sqlalchemy.literal,
         'v': sqlalchemy.literal,
         'bigint': sqlalchemy.BIGINT,

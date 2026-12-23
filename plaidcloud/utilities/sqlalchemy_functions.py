@@ -261,6 +261,7 @@ def _mark_starrocks_unsupported(func_cls, *, starrocks_unsupported):
 class elapsed_seconds(FunctionElement):
     type = Numeric()
     name = 'elapsed_seconds'
+    inherit_cache = True
 
 @compiles(elapsed_seconds)
 def compile_es(element, compiler, **kw):
@@ -298,7 +299,7 @@ def compile_es_snowflake(element, compiler, **kw):
 
 
 class avg(ReturnTypeFromArgs):
-    pass
+    inherit_cache = True
 
 @compiles(avg)
 def compile_avg(element, compiler, **kw):
@@ -322,7 +323,7 @@ def compile_sum_hana(element, compiler, **kwargs):
 
 
 class variance(ReturnTypeFromArgs):
-    pass
+    inherit_cache = True
 
 @compiles(variance)
 def compile_variance(element, compiler, **kw):
@@ -341,6 +342,7 @@ def compile_variance_hana(element, compiler, **kw):
 # so I'm avoiding a future collision
 class custom_values(FromClause):
     named_with_column = True
+    inherit_cache = False  # its rows are written into the SQL and no cache key holds them
 
     def __init__(self, columns, *args, **kw):
         self._column_args = columns
@@ -717,6 +719,7 @@ def compile_import_cast_snowflake(element, compiler, **kw):
 
 class safe_to_timestamp(GenericFunction):
     name = 'to_timestamp'
+    inherit_cache = False  # the rendering reads the format's value
 
 
 @compiles(safe_to_timestamp)
@@ -835,6 +838,7 @@ with warnings.catch_warnings():
 
     class safe_extract(GenericFunction):
         name = 'extract'
+        inherit_cache = False  # the rendering reads the field's value
 
 
 # This one should work with databend, assuming timestamp types are the same
@@ -936,6 +940,7 @@ def _squash_to_numeric(text):
 
 class sql_metric_multiply(GenericFunction):
     name = 'metric_multiply'
+    inherit_cache = True
 
 @compiles(sql_metric_multiply)
 def compile_sql_metric_multiply(element: sql_metric_multiply, compiler: SQLCompiler, **kw: Any) -> str:
@@ -1006,7 +1011,7 @@ _mark_starrocks_unsupported(
 
 class sql_numericize(GenericFunction):
     name = 'numericize'
-    inherit_cache = False
+    inherit_cache = True
 
 
 def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], *replace_every: str | int) -> ColumnElement:
@@ -1092,6 +1097,7 @@ def compile_sql_numericize_three_argument_replace(element: sql_numericize, compi
 
 class sql_integerize_round(GenericFunction):
     name = 'integerize_round'
+    inherit_cache = True
 
 @compiles(sql_integerize_round)
 def compile_sql_integerize_round(element, compiler, **kw):
@@ -1114,6 +1120,7 @@ def compile_sql_integerize_round_databricks(element, compiler, **kw):
 
 class sql_integerize_truncate(GenericFunction):
     name = 'integerize_truncate'
+    inherit_cache = True
 
 @compiles(sql_integerize_truncate)
 def compile_sql_integerize_truncate(element, compiler, **kw):
@@ -1281,6 +1288,7 @@ def compile_sql_slice_string(element, compiler, **kw):
 # This should work with databend, assuming types are fine. length and lpad are available
 class sql_zfill(GenericFunction):
     name = 'zfill'
+    inherit_cache = True
 
 @compiles(sql_zfill)
 def compile_sql_zfill(element, compiler, **kw):
@@ -1299,6 +1307,7 @@ def compile_sql_zfill(element, compiler, **kw):
 
 class sql_normalize_whitespace(GenericFunction):
     name = 'normalize_whitespace'
+    inherit_cache = True
 
 WEIRD_WHITESPACE_CHARS = [
     'n',     # newline
@@ -1372,6 +1381,7 @@ def compile_sql_normalize_whitespace_snowflake(element, compiler, **kw):
 
 class safe_unix_to_timestamp(GenericFunction):
     name = 'unix_to_timestamp'
+    inherit_cache = True
 
 @compiles(safe_unix_to_timestamp)
 def compile_safe_unix_to_timestamp(element, compiler, **kw):
@@ -1416,6 +1426,7 @@ class safe_to_date(GenericFunction):
     # This exists to make to_date behave as Silvio expects in the case of empty date strings.
     # See ALYZ-2428
     name = 'to_date'
+    inherit_cache = False  # the rendering reads the format's value
 
 @compiles(safe_to_date)
 def compile_safe_to_date(element, compiler, **kw):
@@ -1486,6 +1497,7 @@ def compile_safe_to_date_snowflake(element, compiler, **kw):
 
 class safe_round(GenericFunction):
     name = 'round'
+    inherit_cache = True
 
 @compiles(safe_round)
 def compile_safe_round(element, compiler, **kw):
@@ -1524,7 +1536,7 @@ class round_half_even(GenericFunction):
     A binary float rounds on its actual value (``2.675`` is a hair under the tie, so it rounds up only if the float is above it).
     """
     name = 'round_half_even'
-    inherit_cache = True
+    inherit_cache = False  # the rendering reads the digit count
 
 @compiles(round_half_even)
 def compile_round_half_even(element, compiler, **kw):
@@ -1598,6 +1610,7 @@ def compile_unary_mssql(element, compiler, **kw):
 
 class safe_ltrim(GenericFunction):
     name = 'ltrim'
+    inherit_cache = False  # the rendering reads the characters to strip
 
 @compiles(safe_ltrim)
 def compile_safe_ltrim(element: safe_ltrim, compiler: SQLCompiler, **kw: Any) -> str:
@@ -1672,6 +1685,7 @@ def compile_safe_ltrim_starrocks(element, compiler, **kw):
 
 class safe_rtrim(GenericFunction):
     name = 'rtrim'
+    inherit_cache = False  # the rendering reads the characters to strip
 
 @compiles(safe_rtrim)
 def compile_safe_rtrim(element: safe_rtrim, compiler: SQLCompiler, **kw: Any) -> str:
@@ -1704,6 +1718,7 @@ def compile_safe_rtrim_starrocks(element, compiler, **kw):
 
 class safe_trim(GenericFunction):
     name = 'trim'
+    inherit_cache = False  # the rendering reads the characters to strip
 
 @compiles(safe_trim)
 def compile_safe_trim(element: safe_trim, compiler: SQLCompiler, **kw: Any) -> str:
@@ -1736,6 +1751,7 @@ def compile_safe_trim_starrocks(element, compiler, **kw):
 
 class sql_only_ascii(GenericFunction):
     name = 'ascii'
+    inherit_cache = True
 
 @compiles(sql_only_ascii)
 def compile_sql_only_ascii(element, compiler, **kw):
@@ -1794,6 +1810,7 @@ def compile_sql_only_ascii_snowflake(element, compiler, **kw):
 
 class safe_upper(GenericFunction):
     name = 'upper'
+    inherit_cache = True
 
 @compiles(safe_upper)
 def compile_safe_upper(element, compiler, **kw):
@@ -1809,6 +1826,7 @@ def compile_safe_upper(element, compiler, **kw):
 
 class safe_lower(GenericFunction):
     name = 'lower'
+    inherit_cache = True
 
 @compiles(safe_lower)
 def compile_safe_lower(element, compiler, **kw):
@@ -1824,6 +1842,7 @@ def compile_safe_lower(element, compiler, **kw):
 
 class sql_set_null(GenericFunction):
     name = 'null_values'
+    inherit_cache = True
 
 @compiles(sql_set_null)
 def compile_sql_set_null(element, compiler, **kw):
@@ -1841,6 +1860,7 @@ def compile_sql_set_null(element, compiler, **kw):
 
 class sql_safe_divide(GenericFunction):
     name = 'safe_divide'
+    inherit_cache = True
 
 @compiles(sql_safe_divide)
 def compile_safe_divide(element, compiler, **kw):
@@ -1901,6 +1921,7 @@ DATE_ADD_UNITS = ['years', 'months', 'weeks', 'days', 'hours', 'minutes', 'secon
 
 class sql_date_add(GenericFunction):
     name = 'date_add'
+    inherit_cache = False  # `additions` is not among the clauses, so no cache key holds it
 
     def __init__(self, *clauses, **kwargs):
         self.additions = {
@@ -1964,6 +1985,7 @@ def compile_sql_date_add_snowflake(element, compiler, **kw):
 # Still need to check this one
 class sql_to_char(GenericFunction):
     name = 'to_char'
+    inherit_cache = False  # the rendering reads the format's value
 
 @compiles(sql_to_char, 'databend')
 def compile_to_char_databend(element, compiler, **kw):
@@ -2094,6 +2116,7 @@ def compile_to_char_snowflake(element, compiler, **kw):
 
 class sql_to_number(GenericFunction):
     name = 'to_number'
+    inherit_cache = True
 
 # Need to come back to this one
 @compiles(sql_to_number, 'databend')
@@ -2131,6 +2154,7 @@ _mark_starrocks_unsupported(
 
 class sql_transaction_timestamp(GenericFunction):
     name = 'transaction_timestamp'
+    inherit_cache = True
 
 @compiles(sql_transaction_timestamp, 'databend')
 def compile_transaction_timestamp(element, compiler, **kw):
@@ -2156,6 +2180,7 @@ def compile_transaction_timestamp_snowflake(element, compiler, **kw):
 
 class sql_strpos(GenericFunction):
     name = 'strpos'
+    inherit_cache = True
 
 @compiles(sql_strpos, 'databend', 'starrocks')
 def compile_strpos(element, compiler, **kw):
@@ -2179,6 +2204,7 @@ def compile_strpos_snowflake(element, compiler, **kw):
 
 class sql_string_to_array(GenericFunction):
     name = 'string_to_array'
+    inherit_cache = True
 
 @compiles(sql_string_to_array, 'databend', 'starrocks', 'snowflake')
 def compile_string_to_array(element, compiler, **kw):
@@ -3242,7 +3268,7 @@ _STARROCKS_DATE_DIFF = {
 
 class date_diff(GenericFunction):
     name = 'date_diff'
-    inherit_cache = True
+    inherit_cache = False  # the rendering reads the unit's value
 
 @compiles(date_diff, 'starrocks')
 def compile_date_diff_starrocks(element, compiler, **kw):
@@ -3469,7 +3495,7 @@ class vector_distance(GenericFunction):
     """
     type = Double()
     name = 'vector_distance'
-    inherit_cache = True
+    inherit_cache = False  # the rendering reads the metric's value
 
 
 @compiles(vector_distance)
@@ -3800,7 +3826,7 @@ class ends_with(GenericFunction):
 class date_format(GenericFunction):
     """date_format(moment, MySQL format): the format direction the Alteryx converter emits."""
     name = 'date_format'
-    inherit_cache = True
+    inherit_cache = False  # the Databricks rendering reads the format's value
 
 
 def _register_databricks_rename(func_cls, spark_name):
