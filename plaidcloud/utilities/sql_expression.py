@@ -15,6 +15,7 @@ import sqlalchemy
 import sqlalchemy.orm
 from plaidcloud.rpc.database import GUIDHyphens, PlaidCurrency, PlaidVector
 from plaidcloud.rpc.type_conversion import UnsupportedDtype, require_dtype_capability, sqlalchemy_from_dtype
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import operators, visitors
 from toolz.dicttoolz import assoc, merge, valfilter
 from toolz.functoolz import compose, curry, juxt
@@ -752,18 +753,15 @@ _BOOLEAN_CONSTANTS = {'true': True, 'false': False}
 
 
 def _constant_literal(
-    constant: str | int | float | bool, column_type: type[sqlalchemy.types.TypeEngine] | None, column_name: str,
-    variables: dict | None, disable_variables: bool = False,
+    constant: str | int | float | bool, column_type: sqlalchemy.types.TypeEngine | type[sqlalchemy.types.TypeEngine] | None,
+    column_name: str, variables: dict | None, disable_variables: bool = False,
 ) -> sqlalchemy.BindParameter:
     """A target column's constant, bound so that it renders as a parameter and with `literal_binds`.
 
-    Only a string has variables applied. It is bound as the column's type unless that type cannot take it: on a
-    boolean column the text must be `true` or `false`, and is bound as that boolean, and on a date, timestamp or time
-    column it is bound as text. A number or boolean is bound as its own type, because a string type cannot render one
-    as a literal. The caller casts whatever is not bound as the column's type.
-
-    An interval's text stays bound as an interval: on Databricks plaid's interval type reads the text itself, and on
-    StarRocks and Snowflake the cast would be to a datetime, which '01:30:00' is not.
+    Only a string has variables applied. It is bound as the column's type, except that a boolean column takes only
+    `true` or `false`, bound as that boolean, and a date, timestamp or time stays text, which those types cannot render
+    as a literal. An interval keeps its type, because StarRocks and Snowflake store one as a datetime, which its text
+    is not.
     """
     if not isinstance(constant, str):
         return sqlalchemy.literal(constant)
@@ -778,6 +776,21 @@ def _constant_literal(
         raise SQLExpressionError(
             f'The constant for boolean column {column_name!r} must be true or false, but it is {text!r}.')
     return sqlalchemy.literal(boolean)
+
+
+class _UncastText(sqlalchemy.BindParameter):
+    """Text for a column of this parameter's type, which is sent as it is and cast only by `literal_binds`.
+
+    A cast would drop the offset of a timestamp, and where it is a try-cast an invalid date would become NULL.
+    """
+    inherit_cache = True
+
+
+@compiles(_UncastText)
+def _compile_uncast_text(element: _UncastText, compiler: sqlalchemy.sql.compiler.SQLCompiler, **kw: Any) -> str:
+    if kw.get('literal_binds'):
+        return compiler.process(sqlalchemy.cast(sqlalchemy.literal(element.value), element.type), **kw)
+    return compiler.visit_bindparam(element, **kw)
 
 
 def constant_from_clause(
@@ -1807,7 +1820,7 @@ def get_insert_query(target_table: sqlalchemy.Table, target_columns: list[dict],
 def get_update_value(tc: dict, table: sqlalchemy.Table, dtype_map: dict[str, str], variables: dict | None) -> tuple[bool, object]:
     """returns (include, val) where val should be used in the query if include is True, but filtered out if not
 
-    A constant is read as in `constant_from_clause`, but cast only when it is not bound as the column's own type.
+    A constant is read as in `constant_from_clause`, but only a number or a boolean is cast.
     """
     dtype = dtype_map.get(tc['source'], 'text')
     if dtype == 'text':
@@ -1824,7 +1837,11 @@ def get_update_value(tc: dict, table: sqlalchemy.Table, dtype_map: dict[str, str
     if has_constant(tc):
         column_type = sqlalchemy.types.to_instance(sqlalchemy_from_dtype(dtype))
         constant = _constant_literal(tc['constant'], column_type, tc['source'], variables)
-        return (True, constant if constant.type is column_type else sqlalchemy.cast(constant, column_type))
+        if constant.type is column_type:
+            return True, constant
+        if isinstance(constant.value, str):
+            return True, _UncastText(None, constant.value, type_=column_type, unique=True)
+        return True, sqlalchemy.cast(constant, column_type)
     if tc.get('expression'):
         return (True, conditional_empty_string_fn(
             eval_expression(tc['expression'].strip(), variables, [table], value_type=sqlalchemy_from_dtype(dtype))))

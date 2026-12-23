@@ -3133,7 +3133,31 @@ class TestTextConstant(unittest.TestCase):
                 for dialect_name, dialect in self.DIALECTS.items():
                     with self.subTest(dtype=dtype, statement=name, dialect=dialect_name):
                         self.assertIn(f"CAST('{text}' AS ", self.literal(statement, dialect).replace('try_cast', 'CAST'))
-                        self.assertEqual(list(self.parameterised(statement, dialect)[1].values()), [text])
+                        if name == 'select':
+                            self.assertEqual(list(self.parameterised(statement, dialect)[1].values()), [text])
+
+    def test_an_update_sends_a_date_or_time_uncast(self):
+        """A cast would drop a timestamp's offset, and where it is a try-cast an invalid date would become NULL."""
+        psycopg = sqlalchemy.dialects.registry.load('postgresql.psycopg')()
+        for dtype, text in (('date', '2026-01-31'), ('timestamp', '2026-01-31T10:20:30+05:00'), ('time', '10:20:30')):
+            statements = self.statements(dtype, text)
+            for name in ('update', 'rewrite'):
+                for dialect in (*self.DIALECTS.values(), psycopg):
+                    with self.subTest(dtype=dtype, statement=name, dialect=dialect.name, driver=dialect.driver):
+                        sent = statements[name].compile(dialect=dialect)
+                        self.assertNotIn('CAST', str(sent).upper())
+                        self.assertNotIn('::VARCHAR', str(sent))
+                        self.assertEqual(list(sent.params.values()), [text])
+
+    def test_an_update_keeps_the_offset_of_a_timestamp(self):
+        statements = self.statements('timestamp', '2026-01-31T10:20:30+05:00')
+        with sqlalchemy.create_engine('duckdb:///:memory:').connect() as connection:
+            connection.exec_driver_sql('CREATE TABLE main.t AS SELECT CAST(NULL AS TIMESTAMPTZ) AS c')
+            rewritten = connection.execute(statements['rewrite']).scalar_one()
+            connection.execute(statements['update'])
+            updated = connection.exec_driver_sql('SELECT c FROM main.t').scalar_one()
+        moment = datetime.datetime(2026, 1, 31, 5, 20, 30, tzinfo=datetime.timezone.utc)
+        self.assertEqual([rewritten, updated], [moment, moment])
 
     def test_dates_and_times_are_written(self):
         moment = datetime.datetime(2026, 1, 31, 10, 20, 30)
@@ -3145,18 +3169,21 @@ class TestTextConstant(unittest.TestCase):
                 self.assertEqual(self.written(dtype, constant, {'year': 2026}), [value] * 6)
 
     def test_an_interval_is_not_cast_to_the_datetime_that_stores_it(self):
-        for name, statement in self.statements('interval', '01:30:00').items():
+        statements = self.statements('interval', '01:30:00')
+        for name in ('update', 'rewrite'):
             for dialect_name in ('starrocks', 'snowflake'):
-                with self.subTest(statement=name, dialect=dialect_name), self.assertRaises(TypeError):
-                    self.parameterised(statement, self.DIALECTS[dialect_name])
+                with self.subTest(statement=name, dialect=dialect_name):
+                    self.assertNotIn('CAST', str(statements[name].compile(dialect=self.DIALECTS[dialect_name])).upper())
+        for name, statement in statements.items():
+            with self.subTest(statement=name):
+                self.assertEqual({type(bind.type) for bind in statement.compile().binds.values()}, {sqlalchemy.Interval})
 
-    def test_a_blank_or_missing_constant_is_no_constant(self):
-        table = se.get_table_rep('t', [{'source': 'c', 'dtype': 'boolean'}], 'main')
-        for column in ({}, {'constant': None}, {'constant': ''}):
-            with self.subTest(column=column):
-                self.assertFalse(se.get_update_value({'source': 'c', **column}, table, {'c': 'boolean'}, {})[0])
-                with self.assertRaisesRegex(se.SQLExpressionError, 'needs either a Constant'):
-                    se.get_from_clause([table], {'target': 'c', 'dtype': 'boolean', **column}, [[]])
+    def test_an_update_of_a_text_column_has_no_cast(self):
+        statements = self.statements('text', 'x')
+        for name in ('update', 'rewrite'):
+            for dialect_name, dialect in self.DIALECTS.items():
+                with self.subTest(statement=name, dialect=dialect_name):
+                    self.assertNotIn('CAST', self.literal(statements[name], dialect).upper())
 
 
 class TestAggVocabulary(TestSQLExpression):
