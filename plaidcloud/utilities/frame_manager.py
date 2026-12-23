@@ -1206,14 +1206,14 @@ _RULE_SYNTAX = (
     ast.BinOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
 )
 _RULE_GUIDE = (
-    'A rule may use columns, text, numbers, true and false, lists, comparisons, `in`, `and`, `or`, `not` and arithmetic. '
+    'A rule may use columns, text, numbers, `True` and `False`, lists, comparisons, `in`, `and`, `or`, `not` and arithmetic. '
     f'After a column it may use {", ".join(f".{name}" for name in sorted(_RULE_TESTS))}, '
     f'and for text {", ".join(f".str.{name}" for name in sorted(_RULE_TEXT_METHODS))}.'
 )
 
 
 def _has_condition(condition: Any) -> bool:
-    return condition is not None and condition != '' and str(condition) != 'nan'
+    return condition is not None and str(condition) not in ('', 'nan')
 
 
 def _tested_by(method: ast.expr) -> ast.expr | None:
@@ -1250,31 +1250,45 @@ def _refused_part(node: ast.AST) -> ast.AST | None:
     return None
 
 
-def _check_rules(rules: Iterable[tuple[Any, Any]]) -> None:
-    """Refuses a set of rules, each an id and its text, when one of them is not written in the rule language.
+def _parse_rule(rule: Any) -> ast.Expression:
+    """The expression pandas parses, which is not quite the text: pandas first replaces the names in backticks, `@`, `&`
+    and `|`. Its own parser does that here, so the two cannot read a rule differently. pandas also takes each line for an
+    expression, and splits lines where Python's parser does not, so a rule is one line.
 
-    What is checked is the expression pandas parses, which is not quite the text: pandas first replaces the names in
-    backticks, `@`, `&` and `|`. Its own parser does that here, so the two cannot read a rule differently. Neither
-    `PandasExprVisitor` nor `LOCAL_TAG`, the prefix `@` becomes, is public: if a pandas release moves them, importing this
-    module fails, rather than rules going unchecked.
+    Neither `PandasExprVisitor` nor `LOCAL_TAG`, the prefix `@` becomes, is public: if a pandas release moves them,
+    importing this module fails, rather than rules going unchecked.
     """
-    preparse = PandasExprVisitor(env=None, engine='python', parser='pandas').preparser
+    if not isinstance(rule, str):
+        raise SyntaxError('it is not text')
+    text = rule.strip()
+    if len(text.splitlines()) > 1:
+        raise SyntaxError('it has more than one line')
+    return ast.parse(PandasExprVisitor(env=None, engine='python', parser='pandas').preparser(text), mode='eval')
+
+
+def _unreadable_rule(rule_id: Any, rule: Any, error: Exception) -> SQLExpressionError:
+    overflowed = isinstance(error, (RecursionError, MemoryError))
+    reason = 'it is too long or too deeply nested' if overflowed else error.args[0]
+    return SQLExpressionError(f'Rule {rule_id} cannot be applied: {rule}\nIt cannot be read ({reason}). {_RULE_GUIDE}')
+
+
+def _check_rules(rules: Iterable[tuple[Any, Any]]) -> None:
+    """Refuses a set of rules, each an id and its text, when one of them is not written in the rule language."""
     checked = set()
     for rule_id, rule in rules:
-        if not _has_condition(rule) or rule in checked:
+        if not _has_condition(rule) or isinstance(rule, str) and rule in checked:
             continue
-        checked.add(rule)
-        refusal = f'Rule {rule_id} cannot be applied: {rule}'
         try:
-            refused = _refused_part(ast.parse(preparse(str(rule).strip()), mode='eval'))
-        except (SyntaxError, tokenize.TokenError) as e:
-            raise SQLExpressionError(f'{refusal}\nIt cannot be read ({e.args[0]}). {_RULE_GUIDE}') from e
-        if refused is not None:
-            part = ast.unparse(refused).replace(LOCAL_TAG, '@').replace('BACKTICK_QUOTED_STRING_', '')
-            raise SQLExpressionError(f'{refusal}\nIt uses {part}. {_RULE_GUIDE}')
+            refused = _refused_part(_parse_rule(rule))
+            part = refused and ast.unparse(refused).replace(LOCAL_TAG, '@').replace('BACKTICK_QUOTED_STRING_', '')
+        except (SyntaxError, tokenize.TokenError, RecursionError, MemoryError) as e:
+            raise _unreadable_rule(rule_id, rule, e) from e
+        if part is not None:
+            raise SQLExpressionError(f'Rule {rule_id} cannot be applied: {rule}\nIt uses {part}. {_RULE_GUIDE}')
+        checked.add(rule)
 
 
-def apply_rule(df: pd.DataFrame, rules: list[dict], target_columns: list[str] | None = None, include_once: bool = True,
+def apply_rule(df: pd.DataFrame, rules: Iterable[dict], target_columns: list[str] | None = None, include_once: bool = True,
                show_rules: bool = False) -> pd.DataFrame:
     """
     If include_once is True, then condition n+1 only applied to records left after condition n.
@@ -1283,7 +1297,7 @@ def apply_rule(df: pd.DataFrame, rules: list[dict], target_columns: list[str] | 
 
     Args:
         df (pandas.DataFrame): The DataFrame to apply rules on
-        rules (list): A list of rules to apply
+        rules (iterable of dict): The rules to apply
         target_columns (list of str, optional): The target columns to apply rules on.
         include_once (bool, optional): Should records that match multiple rules
             be included ONLY once? Defaults to `True`
@@ -1295,6 +1309,7 @@ def apply_rule(df: pd.DataFrame, rules: list[dict], target_columns: list[str] | 
     Raises:
         SQLExpressionError: A rule is not written in the rule language. No rule is applied.
     """
+    rules = list(rules)
     _check_rules((number, rule.get('condition')) for number, rule in enumerate(rules, start=1))
     target_columns = target_columns or ['value']
     df_final = pd.DataFrame()
@@ -1412,6 +1427,7 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
 
     Raises:
         SQLExpressionError: A rule is not written in the rule language. No rule is applied, whatever `raise_exceptions` says.
+            With `raise_exceptions`, also a rule that turns out to be too long for pandas when it is run.
     """
     target_columns = target_columns or ['value']
     df_rules = df_rules.reset_index(drop=True)
@@ -1491,6 +1507,8 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
                             if rule_id_column:
                                 df_subset.loc[list(df_subset.index), 'rule_id'] = rule[rule_id_column]
                 except Exception as e:
+                    if raise_exceptions and isinstance(e, (RecursionError, SyntaxError)):
+                        raise _unreadable_rule(rule.get(rule_id_column, index), rule[condition_column], e) from e
                     if raise_exceptions:
                         raise
                     df_subset = pd.DataFrame()

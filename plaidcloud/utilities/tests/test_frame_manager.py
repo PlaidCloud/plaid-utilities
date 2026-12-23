@@ -763,6 +763,7 @@ both_ways_to_apply = pytest.mark.parametrize('rows_matched', [rows_matched_by_ap
     ('index > 1', [2, 3]),
     ('region == "@north `x` | &"', []),
     ('\u00a0region == "north"  # the north\n', [0]),
+    ('\u2028region == "north"\x1c', [0]),
     ('region.isin(["north", "south"])', [0, 1]),
     ('~region.isin(other)', [1, 3]),
     ('amount.between(0, qty)', [2, 3]),
@@ -816,6 +817,40 @@ def test_a_rule_that_cannot_be_read_is_refused(rows_matched, rule):
         rows_matched(rule)
 
 
+@both_ways_to_apply
+@pytest.mark.parametrize('separator', [
+    '\n', '\r', '\r\n', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029'])
+def test_a_rule_of_more_than_one_line_is_refused(rows_matched, separator):
+    """Each of these ends a line for pandas, and most of them do not for Python's parser."""
+    for rule in (f'region != "a{separator}b"', f'region == "north"  # the{separator}north', f'(flag and{separator}qty == 1)'):
+        with pytest.raises(SQLExpressionError, match=r'It cannot be read \(it has more than one line\)'):
+            rows_matched(rule)
+
+
+@both_ways_to_apply
+@pytest.mark.parametrize('rule', [['region == "north"'], {'region': 'north'}, 5, pd.NA])
+def test_a_rule_that_is_not_text_is_refused(rows_matched, rule):
+    with pytest.raises(SQLExpressionError, match=r'^Rule \d cannot be applied: .*\nIt cannot be read \(it is not text\)'):
+        rows_matched(rule)
+
+
+@both_ways_to_apply
+@pytest.mark.parametrize('rule', [
+    ' + '.join(['qty'] * 3000) + ' > 0', 'not ' * 20000 + 'flag', 'abs(' + ' + '.join(['qty'] * 500) + ') > 1',
+], ids=['parsed', 'nested', 'refused'])
+def test_a_rule_too_long_or_nested_to_check_is_refused(rows_matched, rule):
+    with pytest.raises(SQLExpressionError, match=r'It cannot be read \(it is too long or too deeply nested\)'):
+        rows_matched(rule)
+
+
+def test_a_rule_too_long_for_pandas_is_one_that_cannot_be_read():
+    with pytest.raises(SQLExpressionError, match=r'^Rule 1 cannot be applied: qty(.*\n)It cannot be read \(it is too long'):
+        rows_matched_by_apply_rules('flag', ' or '.join(['qty == 1'] * 3000))
+    with mock.patch.object(pd.DataFrame, 'query', side_effect=SyntaxError('too many nested parentheses')), \
+            pytest.raises(SQLExpressionError, match=r'It cannot be read \(too many nested parentheses\)'):
+        rows_matched_by_apply_rules('flag')
+
+
 @pytest.mark.parametrize('raise_exceptions', [True, False])
 def test_a_refusal_names_the_rule_and_leaves_nothing_applied(raise_exceptions):
     source = rule_source()
@@ -825,6 +860,7 @@ def test_a_refusal_names_the_rule_and_leaves_nothing_applied(raise_exceptions):
         frame_manager.apply_rules(source, rules, rule_id_column='id', verbose=False, raise_exceptions=raise_exceptions)
     assert str(refused.value).startswith('Rule B0002 cannot be applied: account.str.len() == 4\n')
     assert '.isin' in str(refused.value) and '.str.startswith' in str(refused.value)
+    assert '`True` and `False`' in str(refused.value), 'a rule cannot write true and false'
     pd.testing.assert_frame_equal(source, rule_source())
 
 
@@ -833,6 +869,11 @@ def test_apply_rule_refuses_before_it_applies_the_rules_ahead():
     with pytest.raises(SQLExpressionError, match='^Rule 2 cannot be applied: abs'):
         frame_manager.apply_rule(source, [{'condition': 'flag', 'value': 'a'}, {'condition': 'abs(amount) > 1', 'value': 'b'}])
     pd.testing.assert_frame_equal(source, rule_source())
+
+
+def test_apply_rule_takes_its_rules_from_a_generator():
+    matched = frame_manager.apply_rule(rule_source(), ({'condition': rule, 'value': 'hit'} for rule in ['flag']))
+    assert matched.index.tolist() == [0, 2]
 
 
 def test_a_rule_on_a_missing_column_still_matches_nothing_unless_exceptions_are_raised():
@@ -870,12 +911,13 @@ def test_an_empty_set_of_rules_needs_no_columns():
     assert mapped['value'].tolist() == [''] * 4
 
 
-def test_a_rule_is_given_the_frame_and_nothing_else():
-    """The names in a rule come from the frame alone, whatever the check lets through."""
-    rule = 'region != "" and @include_once == True'
-    with mock.patch.object(frame_manager, '_check_rules'):
+@pytest.mark.parametrize('name', ['include_once', 'of_the_module'])
+def test_a_rule_is_given_the_frame_and_nothing_else(name):
+    """Not what the function that runs it holds, nor its module, whatever the check lets through."""
+    rule = f'region != "" and @{name} == True'
+    with mock.patch.object(frame_manager, '_check_rules'), mock.patch.object(frame_manager, 'of_the_module', True, create=True):
         assert rows_matched_by_apply_rule(rule) == []
-        with pytest.raises(pd.errors.UndefinedVariableError, match='include_once'):
+        with pytest.raises(pd.errors.UndefinedVariableError, match=name):
             rows_matched_by_apply_rules(rule)
 
 
