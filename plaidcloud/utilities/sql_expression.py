@@ -461,35 +461,45 @@ def _assert_safe_expression(source, safe_dict=None):
 
 filter_nulls = curry(valfilter, lambda v: v is not None)
 
-_SQL_STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
-_SPLICE_KEYWORDS = re.compile(
-    r'\b(?:select|from|union|intersect|except|insert|update|delete|drop|create|alter|merge|with|values|into|join)\b',
+_QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`""")
+#: What is left of a quote that is not closed, or a `$$` or `$tag$` quote, once `_QUOTED` text is taken out.
+_UNREADABLE_QUOTING = re.compile(r"""['"`]|(?<![\w$])\$\w*\$""")
+_FROM_BEFORE_A_VALUE = re.compile(
+    r'\b((?:extract|trim|substring|overlay)\s*\([^()]*[^()\s]|is\s+(?:not\s+)?distinct)\s+from\b', re.IGNORECASE)
+_STATEMENT_WORDS = re.compile(
+    r'\b(?:select|from|union|intersect|except|insert|update|delete|drop|create|alter|merge|with|values|into|join|table)\b',
     re.IGNORECASE)
 _CUSTOM_OPERATOR = re.compile(r'[!%&*+:?\-/<=>@^|~]{1,4}|[A-Za-z]+(?: [A-Za-z]+){0,3}')
 
 
-def _assert_no_raw_sql_splice(compiled) -> None:
-    """Refuse a built expression whose raw-SQL carriers (`literal_column`, `.op()`) hold a subquery or statement.
+def _holds_a_statement(sql: str) -> bool:
+    """Whether SQL, its quoted text already taken out, has a word of a statement, a separator or a comment. A FROM that comes
+    before a value, as in `EXTRACT(YEAR FROM x)`, is not one; what follows it still counts."""
+    return any(mark in sql for mark in (';', '--', '/*', '#')) or (
+        _STATEMENT_WORDS.search(_FROM_BEFORE_A_VALUE.sub(r'\1 ', sql)) is not None)
 
-    `_assert_safe_expression` polices names, never the strings handed to them, and `literal_column` is
-    allowed because the product uses it. Its body reaches the statement verbatim, so one that reads another
-    table sits outside any row filter the enclosing query carries.
-    """
-    if not isinstance(compiled, sqlalchemy.sql.ClauseElement):
-        return
-    for node in visitors.iterate(compiled):
+
+def _raw_sql_reason(result: object) -> str | None:
+    """Why the text that an evaluated expression writes into SQL as it is (`literal_column`, `.op()`) is refused, when
+    it is: `_assert_safe_expression` checks names, never the strings handed to them. It looks for words and does not
+    parse."""
+    if not isinstance(result, sqlalchemy.sql.ClauseElement):
+        return None
+    for node in visitors.iterate(result):
         if isinstance(node, sqlalchemy.sql.elements.ColumnClause) and node.is_literal:
-            body = _SQL_STRING_LITERAL.sub('', str(node.name))
-            if "'" in body or ';' in body or '--' in body or '/*' in body or '#' in body or _SPLICE_KEYWORDS.search(body):
-                raise SQLExpressionError(
-                    'Error in expression:\n    literal_column({!r}) may not contain a statement or subquery.'.format(str(node.name)))
-        operator = getattr(node, 'operator', None)
-        opstring = getattr(operator, 'opstring', None)
+            text = str(node.name)
+            unquoted = _QUOTED.sub(' ? ', text)
+            if _UNREADABLE_QUOTING.search(unquoted) or re.search(r"""\\['"`]""", text):
+                return (f'literal_column({text!r}) has quotes that cannot be checked. Close each one, write a quote '
+                        'inside quoted text as two, and do not put a backslash before a quote or use $$ or $tag$.')
+            if _holds_a_statement(unquoted):
+                return f'literal_column({text!r}) may not contain a statement or subquery.'
+        opstring = getattr(getattr(node, 'operator', None), 'opstring', None)
         if opstring is not None and (
-                not _CUSTOM_OPERATOR.fullmatch(opstring) or '--' in opstring or '/*' in opstring
+                not _CUSTOM_OPERATOR.fullmatch(opstring) or _holds_a_statement(opstring)
                 or {w.lower() for w in opstring.split()} & {'or', 'xor'}):
-            raise SQLExpressionError(
-                'Error in expression:\n    operator {!r} is not permitted.'.format(opstring))
+            return f'operator {opstring!r} is not permitted.'
+    return None
 
 
 def _one_value_of(sequence: tuple | list, value_type: sqlalchemy.types.TypeEngine | type[sqlalchemy.types.TypeEngine] | None) -> bool:
@@ -569,8 +579,7 @@ def eval_expression(expression: str, variables: dict | None, tables: list[sqlalc
             + '    {}\n'.format(expression)
             + message
         )
-    _assert_no_raw_sql_splice(result)
-    if reason := several_values_reason(result, value_type):
+    if reason := _raw_sql_reason(result) or several_values_reason(result, value_type):
         raise SQLExpressionError(f'Error in expression:\n    {expression}\n{reason}')
     return result
 
@@ -2292,7 +2301,7 @@ def allocate(
     return allocation_select
 
 
-def eval_rule(rule: str, variables: dict, tables: list, extra_keys=None, disable_variables=False, table_numbering_start=1):
+def eval_rule(rule: str, variables: dict | None, tables: list[sqlalchemy.Table], extra_keys: dict | None = None, disable_variables: bool = False, table_numbering_start: int = 1) -> Any:
     safe_dict = get_safe_dict(tables, extra_keys, table_numbering_start=table_numbering_start)
 
     try:
@@ -2312,7 +2321,7 @@ def eval_rule(rule: str, variables: dict, tables: list, extra_keys=None, disable
         raise SQLExpressionError(
             f'Error in rule evaluation:\n{rule}\n' + str(e)
         )
-    if reason := several_values_reason(result):
+    if reason := _raw_sql_reason(result) or several_values_reason(result):
         raise SQLExpressionError(f'Error in rule evaluation:\n{rule}\n{reason}')
     return result
 
