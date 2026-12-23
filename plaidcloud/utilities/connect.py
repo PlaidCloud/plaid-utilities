@@ -9,18 +9,19 @@
 
 import os
 import shutil
-import requests
 
+import requests
 from plaidcloud.rpc.logger import Logger
 from plaidcloud.rpc.rpc_connect import Connect, PlaidXLConnect
-from plaidcloud.utilities import load_utility_scripts, validate_utility_script
-from plaidcloud.utilities.query import Connection, Table
+
 import plaidcloud.utilities.data_helpers as dh
 import plaidcloud.utilities.frame_manager as fm
+from plaidcloud.utilities import load_utility_scripts, validate_utility_script
+from plaidcloud.utilities.query import Connection, Table
 
 try:
     import xlwings as xw  # pylint: disable=import-error
-except:
+except Exception:
     xw = None
 
 __author__ = 'Pat Buxton'
@@ -94,7 +95,7 @@ class PlaidConnection(Connect, Connection):
         if isinstance(self._workflow_id, str) and self._workflow_id != '':
             self._logger.debug('Workflow ID: {0}'.format(self.workflow_id))
 
-    def get_table(self, table_name, create_on_missing=True):
+    def get_table(self, table_name: str, create_on_missing: bool = True) -> Table:
         return Table(self, table_name, create_on_missing=create_on_missing)
 
     def get_workbook(self, xl_path):
