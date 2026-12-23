@@ -3040,6 +3040,101 @@ class TestHasConstant(unittest.TestCase):
                 self.assertFalse(se.has_constant(column))
 
 
+class TestTextConstant(unittest.TestCase):
+    """Text is all the step form sends for a constant, so on every engine it has to build whether the statement is
+    rendered with parameters or with `literal_binds`."""
+
+    DIALECTS = {
+        name: sqlalchemy.dialects.registry.load(name)()
+        for name in ('databend', 'starrocks', 'snowflake', 'databricks', 'postgresql', 'duckdb')
+    }
+
+    def statements(self, dtype: str, constant: object, variables: dict | None = None) -> dict[str, sqlalchemy.Executable]:
+        """Each statement a step builds from the constant of its one `dtype` column."""
+        source_columns = [{'source': 'c', 'dtype': dtype}]
+        table = se.get_table_rep('t', source_columns, 'main')
+        updates = [{'source': 'c', 'constant': constant}]
+        return {
+            'select': se.get_select_query(
+                [table], [source_columns], [{'target': 'c', 'dtype': dtype, 'constant': constant}], [], variables=variables),
+            'update': se.get_update_query(table, updates, [], {'c': dtype}, variables),
+            'rewrite': se.get_update_rewrite_query(
+                table, source_columns, updates, ['table.c.is_(None)'], {'c': dtype}, variables),
+        }
+
+    def parameterised(self, statement: sqlalchemy.Executable, dialect: sqlalchemy.Dialect) -> tuple[str, dict]:
+        """The SQL and the parameter values as the driver is handed them."""
+        compiled_statement = statement.compile(dialect=dialect)
+        processors = {
+            name: bind.type.dialect_impl(dialect).bind_processor(dialect) or ident
+            for name, bind in compiled_statement.binds.items()
+        }
+        return str(compiled_statement), {name: processors[name](value) for name, value in compiled_statement.params.items()}
+
+    def literal(self, statement: sqlalchemy.Executable, dialect: sqlalchemy.Dialect) -> str:
+        return str(statement.compile(dialect=dialect, compile_kwargs={'literal_binds': True}))
+
+    def written(self, dtype: str, constant: object, variables: dict | None = None) -> list[object]:
+        """What each statement leaves in the column of a one-row DuckDB table, run both ways."""
+        values = []
+        with sqlalchemy.create_engine('duckdb:///:memory:').connect() as connection:
+            for name, statement in self.statements(dtype, constant, variables).items():
+                literal = sqlalchemy.text(self.literal(statement, self.DIALECTS['duckdb']).replace(':', '\\:'))
+                for runnable in (statement, literal):
+                    connection.exec_driver_sql(f'CREATE OR REPLACE TABLE main.t AS SELECT CAST(NULL AS {dtype}) AS c')
+                    result = connection.execute(runnable)
+                    if name == 'update':
+                        result = connection.exec_driver_sql('SELECT c FROM main.t')
+                    values.append(result.scalar_one())
+        return values
+
+    def test_true_and_false_build_what_a_json_boolean_does(self):
+        for text, boolean in (('true', True), ('True', True), (' TRUE ', True), ('false', False), ('FALSE\n', False)):
+            expected = self.statements('boolean', boolean)
+            for name, statement in self.statements('boolean', text).items():
+                for dialect_name, dialect in self.DIALECTS.items():
+                    with self.subTest(text=text, statement=name, dialect=dialect_name):
+                        self.assertEqual(self.parameterised(statement, dialect), self.parameterised(expected[name], dialect))
+                        self.assertEqual(self.literal(statement, dialect), self.literal(expected[name], dialect))
+
+    def test_boolean_constants_are_written(self):
+        for constant, boolean in (('true', True), (' False ', False), (True, True), (False, False), (1, True), (0, False)):
+            with self.subTest(constant=constant):
+                self.assertEqual(self.written('boolean', constant), [boolean] * 6)
+
+    def test_boolean_from_a_variable(self):
+        for value, boolean in (('true', True), (' FALSE ', False), (True, True), (False, False)):
+            with self.subTest(value=value):
+                self.assertEqual(self.written('boolean', '{flag}', {'flag': value}), [boolean] * 6)
+
+    def test_other_text_on_a_boolean_column_is_refused(self):
+        for constant, value in (('yes', 'yes'), ('1', '1'), ('t', 't'), ('true false', 'true false'), ('  ', '  '),
+                                ('{flag}', 'maybe'), ('{blank}', ''), ('{number}', '1')):
+            with self.subTest(constant=constant):
+                with self.assertRaises(se.SQLExpressionError) as caught:
+                    self.statements('boolean', constant, {'flag': 'maybe', 'blank': '', 'number': 1})
+                self.assertEqual(
+                    str(caught.exception),
+                    f"The constant for boolean column 'c' must be true or false, but it is {value!r}.")
+
+    def test_an_update_refuses_other_text_on_a_boolean_column(self):
+        table = se.get_table_rep('t', [{'source': 'c', 'dtype': 'boolean'}], 'main')
+        with self.assertRaisesRegex(se.SQLExpressionError, "boolean column 'c' must be true or false, but it is 'yes'"):
+            se.get_update_value({'source': 'c', 'constant': 'yes'}, table, {'c': 'boolean'}, {})
+
+    def test_braces_stay_text_when_variables_are_disabled(self):
+        with self.assertRaisesRegex(se.SQLExpressionError, r"it is '\{flag\}'"):
+            se.constant_from_clause('{flag}', None, sqlalchemy.Boolean, 'c', {'flag': 'true'}, disable_variables=True)
+
+    def test_a_blank_or_missing_constant_is_no_constant(self):
+        table = se.get_table_rep('t', [{'source': 'c', 'dtype': 'boolean'}], 'main')
+        for column in ({}, {'constant': None}, {'constant': ''}):
+            with self.subTest(column=column):
+                self.assertFalse(se.get_update_value({'source': 'c', **column}, table, {'c': 'boolean'}, {})[0])
+                with self.assertRaisesRegex(se.SQLExpressionError, 'needs either a Constant'):
+                    se.get_from_clause([table], {'target': 'c', 'dtype': 'boolean', **column}, [[]])
+
+
 class TestAggVocabulary(TestSQLExpression):
     """One definition of "this agg leaves the value alone", so callers stop restating it."""
 

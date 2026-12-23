@@ -748,23 +748,38 @@ def has_constant(column_config: dict) -> bool:
     return constant is not None and constant != ''
 
 
+_BOOLEAN_CONSTANTS = {'true': True, 'false': False}
+
+
+def _constant_literal(
+    constant: str | int | float | bool, column_type: type[sqlalchemy.types.TypeEngine] | None, column_name: str,
+    variables: dict | None, disable_variables: bool = False,
+) -> sqlalchemy.BindParameter:
+    """A target column's constant, bound so that it renders as a parameter and with `literal_binds`.
+
+    Only a string has variables applied and is bound as the column's type. A boolean type binds no string, so on a
+    boolean column the text must be `true` or `false`, and is bound as that boolean. A number or boolean is bound
+    as its own type, for the caller to cast, because a string type cannot render one as a literal.
+    """
+    if not isinstance(constant, str):
+        return sqlalchemy.literal(constant)
+    text = constant if disable_variables else apply_variables(constant, variables)
+    if not isinstance(sqlalchemy.types.to_instance(column_type), sqlalchemy.Boolean):
+        return sqlalchemy.literal(text, type_=column_type)
+    boolean = _BOOLEAN_CONSTANTS.get(text.strip().lower())
+    if boolean is None:
+        raise SQLExpressionError(
+            f'The constant for boolean column {column_name!r} must be true or false, but it is {text!r}.')
+    return sqlalchemy.literal(boolean)
+
+
 def constant_from_clause(
     constant: str | int | float | bool, sort_type: bool | None, cast_type: type[sqlalchemy.types.TypeEngine] | None,
     name: str, variables: dict | None = None, disable_variables: bool = False, trim_zeroes: bool = False,
     sort_options: dict | None = None,
 ) -> sqlalchemy.Label:
-    """Get a representation of a target column based on a constant. See process_fn & get_from_clause for explanation of arguments
-
-    Only a string has variables applied and is bound as the column's type. A number or boolean
-    is bound as its own type and converted by the cast, because a string type cannot render one
-    as a literal.
-    """
-    if not isinstance(constant, str):
-        const = sqlalchemy.literal(constant)
-    elif disable_variables:
-        const = sqlalchemy.literal(constant, type_=cast_type)
-    else:
-        const = sqlalchemy.literal(apply_variables(constant, variables), type_=cast_type)
+    """Get a representation of a target column based on a constant. See process_fn & get_from_clause for explanation of arguments"""
+    const = _constant_literal(constant, cast_type, name, variables, disable_variables)
 
     # never aggregate
     return process_fn(sort_type, cast_type, None, name, trim_zeroes, sort_options)(const)
@@ -1785,7 +1800,7 @@ def get_insert_query(target_table: sqlalchemy.Table, target_columns: list[dict],
 def get_update_value(tc: dict, table: sqlalchemy.Table, dtype_map: dict[str, str], variables: dict | None) -> tuple[bool, object]:
     """returns (include, val) where val should be used in the query if include is True, but filtered out if not
 
-    A number or boolean constant is bound and cast as in `constant_from_clause`.
+    A constant is read as in `constant_from_clause`, but only a number or boolean is cast.
     """
     dtype = dtype_map.get(tc['source'], 'text')
     if dtype == 'text':
@@ -1800,10 +1815,9 @@ def get_update_value(tc: dict, table: sqlalchemy.Table, dtype_map: dict[str, str
     if tc.get('nullify'):
         return (True, None)
     if has_constant(tc):
-        constant = tc['constant']
-        if not isinstance(constant, str):
-            return (True, sqlalchemy.cast(sqlalchemy.literal(constant), sqlalchemy_from_dtype(dtype)))
-        return (True, conditional_empty_string_fn(sqlalchemy.literal(apply_variables(constant, variables), type_=sqlalchemy_from_dtype(dtype))))
+        column_type = sqlalchemy_from_dtype(dtype)
+        constant = _constant_literal(tc['constant'], column_type, tc['source'], variables)
+        return (True, constant if isinstance(constant.value, str) else sqlalchemy.cast(constant, column_type))
     if tc.get('expression'):
         return (True, conditional_empty_string_fn(
             eval_expression(tc['expression'].strip(), variables, [table], value_type=sqlalchemy_from_dtype(dtype))))
