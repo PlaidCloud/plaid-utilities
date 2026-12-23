@@ -272,19 +272,14 @@ def download(
     if not conn:
         try:
             rpc = Connect()
-        except:
+        except Exception:
             logger.exception('Could not connect via RPC')
             return False
         conn = Connection(project=rpc.project_id)
 
     try:
-        return_df = configuration['return_df']
-    except:
-        return_df = True
-
-    try:
         project_id = configuration['project_id']
-    except:
+    except Exception:
         project_id = conn.project_id
 
     dfs = []

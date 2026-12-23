@@ -3,17 +3,17 @@
 
 """Data manipulation and cost allocation helpers."""
 
-import os
-import re
-import math
-import platform
-import locale
 import functools
+import locale
+import math
+import os
+import platform
+import re
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import is_numeric_dtype, is_object_dtype
 import texttable
+from pandas.api.types import is_numeric_dtype, is_object_dtype
 
 # Note: one function imports from IPython
 
