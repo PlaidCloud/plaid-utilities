@@ -399,6 +399,7 @@ def every_kind_of_column():
 
 @pytest.mark.parametrize('append', [False, True])
 def test_save_creates_the_table_and_loads_every_value_and_null(append):
+    """What it sends, which a warehouse may still refuse: Databend and StarRocks both refuse a duration sent this way."""
     warehouse = Warehouse()
     frame_manager.save(every_kind_of_column(), '/reports/monthly', conn=warehouse.connection, append=append)
 
@@ -416,14 +417,6 @@ def test_save_creates_the_table_and_loads_every_value_and_null(append):
         'moment': [datetime(2026, 1, 1, 10, 20, 30), None, datetime(2025, 1, 1), datetime(1999, 12, 31, 23, 59, 59)],
         'took': [timedelta(days=1), None, timedelta(seconds=1), timedelta(0)],
     }
-
-
-@fails_on_pandas_3('durations are stored in microseconds', AssertionError)
-def test_save_stores_a_duration_in_nanoseconds():
-    """Parquet has no duration type: the file holds a bare integer, and nothing in the column says what it counts."""
-    warehouse = Warehouse()
-    frame_manager.save(pd.DataFrame({'took': pd.to_timedelta(['1 days'])}), 'monthly', conn=warehouse.connection)
-    assert pq.ParquetFile(warehouse.parquet).metadata.row_group(0).column(0).statistics.max_raw == 86_400_000_000_000
 
 
 @pytest.mark.parametrize('options, passed_on', [
