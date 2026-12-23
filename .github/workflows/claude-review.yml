@@ -105,7 +105,7 @@ jobs:
       # blocked, the run summary names the denied endpoint — add it below
       # (or set egress-policy: audit briefly to learn the set).
       - name: Harden runner (egress firewall)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
           disable-sudo: true
@@ -324,7 +324,7 @@ jobs:
       # SECURITY: egress firewall — see rationale in the triage job. This is
       # the primary exfil control for the Bash + secrets review context.
       - name: Harden runner (egress firewall)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
           disable-sudo: true
@@ -344,7 +344,7 @@ jobs:
           fetch-depth: 0
 
       - name: Claude review (${{ needs.triage.outputs.verdict }})
-        uses: anthropics/claude-code-action@9cdae7f0d995e3ba7c33f226087fdf82a59cd520 # v1
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         env:
           GH_TOKEN: ${{ secrets.CLAUDE_REVIEWER_TOKEN || secrets.GITHUB_TOKEN }}
         with:
@@ -468,7 +468,7 @@ jobs:
       # and holds no Anthropic key — only the GitHub token for `gh pr comment`
       # — so its allowlist is just GitHub.
       - name: Harden runner (egress firewall)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
           disable-sudo: true
@@ -533,7 +533,7 @@ jobs:
       # SECURITY: egress firewall — see rationale in the triage job. Primary
       # exfil control for the Bash + secrets follow-up context.
       - name: Harden runner (egress firewall)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
           disable-sudo: true
@@ -568,7 +568,7 @@ jobs:
 
       - name: Claude follow-up
         if: steps.keycheck.outputs.present == 'true'
-        uses: anthropics/claude-code-action@9cdae7f0d995e3ba7c33f226087fdf82a59cd520 # v1
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         env:
           GH_TOKEN: ${{ secrets.CLAUDE_REVIEWER_TOKEN || secrets.GITHUB_TOKEN }}
         with:

@@ -828,6 +828,23 @@ class TestExecute(unittest.TestCase):
         self.assertIsInstance(df, pd.DataFrame)
         self.assertEqual(list(df['a']), [1, 2])
 
+    def test_execute_return_df_keeps_text_as_the_query_returned_it(self):
+        rows = [
+            {'city': 'East', 'note': None, 'n': 1},
+            {'city': 'Zürich', 'note': 'first\n"second"', 'n': 2},
+        ]
+        conn = make_connection()
+        conn.rpc.analyze.query.query.return_value = rows
+        df = conn.execute('SELECT city, note, n FROM t', return_df=True)
+        self.assertEqual(df.to_dict('records'), rows)
+
+    def test_execute_return_df_without_rows_is_an_empty_frame(self):
+        conn = make_connection()
+        conn.rpc.analyze.query.query.return_value = []
+        df = conn.execute('SELECT 1', return_df=True)
+        self.assertIsInstance(df, pd.DataFrame)
+        self.assertTrue(df.empty)
+
     def test_execute_return_df_non_list_returns_none(self):
         conn = make_connection()
         conn.rpc.analyze.query.query.return_value = 'not-a-list'
