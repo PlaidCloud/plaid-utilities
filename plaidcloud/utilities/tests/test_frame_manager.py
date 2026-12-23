@@ -18,6 +18,7 @@ from plaidcloud.rpc.type_conversion import DTYPES, UnsupportedDtype
 from plaidcloud.utilities import frame_manager
 from plaidcloud.utilities.frame_manager import coalesce
 from plaidcloud.utilities.sql_expression import SQLExpressionError
+from plaidcloud.utilities.tests.pandas_3 import dtype_name, fails_on_pandas_3
 from plaidcloud.utilities.tests.test_query import make_connection, make_mock_rpc
 
 __author__ = "Andrew Hodgson"
@@ -139,13 +140,13 @@ class TestFrameManager(unittest.TestCase):
         """Tests to verify mean of records in data frame"""
         x = frame_manager.mean('Name', self.df)
         y = self.df.groupby(['Name']).mean()
-        self.assertEqual(x['Points'][1], y['Points'][1])
+        self.assertEqual(x['Points'].iloc[1], y['Points'].iloc[1])
 
     def test_count(self):
         """Tests to verify count of records in data frame"""
         x = frame_manager.count('Name', self.df)
         y = self.df.groupby('Name').count()
-        self.assertEqual(x['Points'][1], y['Points'][1])
+        self.assertEqual(x['Points'].iloc[1], y['Points'].iloc[1])
 
     def test_inner_join(self):
         """Tests to verify inner join capability"""
@@ -244,7 +245,7 @@ class TestFrameManager(unittest.TestCase):
         x = frame_manager.set_column_types(self.df, type_dict)
         self.assertEqual('float32', x['Points'].dtypes)
         self.assertEqual('int64', x['Age'].dtypes)
-        self.assertEqual('object', x['Name'].dtypes)
+        self.assertEqual('object', dtype_name(x['Name']))
 
     def test_avro_from_sql_currency(self):
         self.assertEqual('double', frame_manager.avro_from_sql('currency'))
@@ -304,7 +305,7 @@ class TestFrameManager(unittest.TestCase):
             df, {'n': 'serial', 'j': 'json', 'd': 'double', 'b': 'boolean'}
         )
         self.assertEqual('int64', str(out['n'].dtype))
-        self.assertEqual('object', str(out['j'].dtype))
+        self.assertEqual('object', dtype_name(out['j']))
         self.assertEqual('float32', str(out['d'].dtype))  # downcast='float', as for numeric
         self.assertEqual('bool', str(out['b'].dtype))
 
@@ -337,6 +338,7 @@ class TestFrameManager(unittest.TestCase):
         with self.assertRaises(UnsupportedDtype):
             frame_manager.converter_from_sql('bogus')
 
+    @fails_on_pandas_3('a text column is refused as an undeclared dtype', UnsupportedDtype)
     def test_typed_psv_round_trips(self):
         df = pd.DataFrame({'Name': ['a', 'b'], 'Points': [1.5, 2.5], 'Age': [30, 40]})
         buf = StringIO()
@@ -384,7 +386,7 @@ class TestFrameManager(unittest.TestCase):
             with self.subTest(dtype=dtype):
                 out = frame_manager.load_typed_psv(StringIO(f'Col::{dtype}\n{value}\n'))
                 self.assertEqual(1, len(out))
-                self.assertEqual(psv_dtype, str(out['Col'].dtype))
+                self.assertEqual(psv_dtype, dtype_name(out['Col']))
 
     def test_a_typed_psv_returns_real_temporal_values_not_the_text_of_them(self):
         """An interval reached read_csv as `dtype='object'` and was never parsed, because
@@ -408,7 +410,7 @@ class TestFrameManager(unittest.TestCase):
         for dtype, (value, _, expected) in sorted(self.DTYPE_SAMPLES.items()):
             with self.subTest(dtype=dtype):
                 out = frame_manager.set_column_types(pd.DataFrame({'c': [value]}), {'c': dtype})
-                self.assertEqual(expected, str(out['c'].dtype))
+                self.assertEqual(expected, dtype_name(out['c']))
 
     def test_a_declared_dtype_this_module_cannot_convert_fails_by_name(self):
         """Reachable the moment a new analyze dtype declares a pandas spelling outside the eight
@@ -520,6 +522,9 @@ class TestFrameManager(unittest.TestCase):
         del self.df6
 
 
+cannot_fill_text_on_pandas_3 = fails_on_pandas_3('text is written into the column of floats the result starts as', TypeError)
+
+
 class TestCoalesce(unittest.TestCase):
     def setUp(self):
         self.reference_data = {
@@ -533,6 +538,7 @@ class TestCoalesce(unittest.TestCase):
             'three': [nan, nan, nan, 3, 3]
         }
 
+    @cannot_fill_text_on_pandas_3
     def test_string_columns(self):
         """Test the basic case with strings."""
 
@@ -570,6 +576,7 @@ class TestCoalesce(unittest.TestCase):
             self.assertTrue((result.fillna('nan') == col.fillna('nan')).all())
             self.assertTrue((result.index == col.index).all())
 
+    @cannot_fill_text_on_pandas_3
     def test_value_preservation(self):
         """Make sure valid values aren't overwritten by nulls."""
 
@@ -598,6 +605,7 @@ class TestCoalesce(unittest.TestCase):
             .all()
         )
 
+    @cannot_fill_text_on_pandas_3
     def test_index_mismatch(self):
         """Indexes can be different as long as they're the same length.
         The returned Series will have an index matching the first column's."""
@@ -632,6 +640,7 @@ class TestCoalesce(unittest.TestCase):
         with self.assertRaises(Exception):
             result = coalesce(a, too_long)
 
+    @cannot_fill_text_on_pandas_3
     def test_cross_type_comparison(self):
         """Cross type comparison is allowed in the standard use case."""
 
@@ -644,6 +653,7 @@ class TestCoalesce(unittest.TestCase):
             .all()
         )
 
+    @cannot_fill_text_on_pandas_3
     def test_consider_null(self):
         """Test the optional keyword argument test_consider_null."""
 

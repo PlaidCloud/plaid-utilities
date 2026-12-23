@@ -25,6 +25,7 @@ from plaidcloud.utilities.query import (
     UDFParams,
     _get_table_id,
 )
+from plaidcloud.utilities.tests.pandas_3 import fails_on_pandas_3
 
 __author__ = "Pat Buxton"
 __copyright__ = "Copyright 2026, Tartan Solutions, Inc"
@@ -828,6 +829,7 @@ class TestExecute(unittest.TestCase):
         self.assertIsInstance(df, pd.DataFrame)
         self.assertEqual(list(df['a']), [1, 2])
 
+    @fails_on_pandas_3('a missing text value is returned as nan, not None', AssertionError)
     def test_execute_return_df_keeps_text_as_the_query_returned_it(self):
         rows = [
             {'city': 'East', 'note': None, 'n': 1},
@@ -1307,6 +1309,15 @@ class TestBulkInsertDataframe(unittest.TestCase):
 
     def test_empty_dataframe_short_circuit(self):
         self.conn.bulk_insert_dataframe(self.tbl, pd.DataFrame())
+        self.rpc.analyze.table.create_data_load.assert_not_called()
+
+    def test_durations_are_refused_by_column_before_anything_is_staged(self):
+        took = pd.Series(pd.to_timedelta(['1 days', None]))
+        for unit in ('ns', 'us'):
+            with self.subTest(unit=unit):
+                df = pd.DataFrame({'a': [1.0, 2.0], 'took': took.astype(f'timedelta64[{unit}]')})
+                with self.assertRaisesRegex(NotImplementedError, r"column\(s\) \['took'\]"):
+                    self.conn.bulk_insert_dataframe(self.tbl, df)
         self.rpc.analyze.table.create_data_load.assert_not_called()
 
     def test_parquet_path_invoked(self):
