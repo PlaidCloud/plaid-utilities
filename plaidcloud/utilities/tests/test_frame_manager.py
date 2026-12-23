@@ -769,6 +769,7 @@ both_ways_to_apply = pytest.mark.parametrize('rows_matched', [rows_matched_by_ap
     ('amount.between(0, qty)', [2, 3]),
     ('amount.between(0, 3, inclusive="neither")', [0]),
     ('day.isnull()', [3]),
+    ('flag.duplicated()', [2, 3]),
     ('day.notna() and amount.gt(-1)', [0, 2]),
     ('region.str.startswith("s")', [1]),
     ('`Cost Center`.str.contains("a|b")', [0, 1]),
@@ -811,7 +812,10 @@ def test_a_rule_that_uses_anything_else_is_refused(rows_matched, rule, part):
 
 
 @both_ways_to_apply
-@pytest.mark.parametrize('rule', ['region ==', 'region = "north"', 'region == "north', '(region == "north"', '`region == "north"'])
+@pytest.mark.parametrize('rule', [
+    'region ==', 'region = "north"', 'region == "north', '(region == "north"', '`region == "north"', ' ',
+    'region == "\0"', 'region == "\ud800"',
+], ids=ascii)
 def test_a_rule_that_cannot_be_read_is_refused(rows_matched, rule):
     with pytest.raises(SQLExpressionError, match=r'It cannot be read \('):
         rows_matched(rule)

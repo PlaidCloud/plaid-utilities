@@ -1216,31 +1216,22 @@ def _has_condition(condition: Any) -> bool:
     return condition is not None and str(condition) not in ('', 'nan')
 
 
-def _tested_by(method: ast.expr) -> ast.expr | None:
-    """What a listed test is called on, the `region` of `region.isin` and of `region.str.lower`. None for any other."""
-    match method:
-        case ast.Attribute(value=ast.Attribute(value=tested, attr='str'), attr=name) if name in _RULE_TEXT_METHODS:
-            return tested
-        case ast.Attribute(value=tested, attr=name) if name in _RULE_TESTS:
-            return tested
-    return None
-
-
 def _refused_part(node: ast.AST) -> ast.AST | None:
     """The first part of a parsed rule that a rule may not use, or None."""
     parts = list(ast.iter_child_nodes(node))
-    if isinstance(node, ast.Name):
-        allowed = not node.id.startswith(LOCAL_TAG)
-    elif isinstance(node, ast.Constant):
-        allowed = node.value is None or isinstance(node.value, (str, int, float))
-    elif isinstance(node, ast.Call):
-        tested = _tested_by(node.func)
-        allowed = tested is not None
-        parts = [tested, *node.args, *node.keywords]
-    elif isinstance(node, ast.keyword):
-        allowed = node.arg is not None and not any(isinstance(part, (ast.Name, ast.Call)) for part in ast.walk(node.value))
-    else:
-        allowed = isinstance(node, _RULE_SYNTAX)
+    match node:
+        case ast.Name():
+            allowed = not node.id.startswith(LOCAL_TAG)
+        case ast.Constant():
+            allowed = node.value is None or isinstance(node.value, (str, int, float))
+        case ast.Call(func=ast.Attribute(value=ast.Attribute(value=column, attr='str'), attr=name)) if name in _RULE_TEXT_METHODS:
+            allowed, parts = True, [column, *node.args, *node.keywords]
+        case ast.Call(func=ast.Attribute(value=column, attr=name)) if name in _RULE_TESTS:
+            allowed, parts = True, [column, *node.args, *node.keywords]
+        case ast.keyword():
+            allowed = node.arg is not None and not any(isinstance(part, (ast.Name, ast.Call)) for part in ast.walk(node.value))
+        case _:
+            allowed = isinstance(node, _RULE_SYNTAX)
     if not allowed:
         return node
     for part in parts:
@@ -1250,42 +1241,38 @@ def _refused_part(node: ast.AST) -> ast.AST | None:
     return None
 
 
-def _parse_rule(rule: Any) -> ast.Expression:
-    """The expression pandas parses, which is not quite the text: pandas first replaces the names in backticks, `@`, `&`
-    and `|`. Its own parser does that here, so the two cannot read a rule differently. pandas also takes each line for an
-    expression, and splits lines where Python's parser does not, so a rule is one line.
-
-    Neither `PandasExprVisitor` nor `LOCAL_TAG`, the prefix `@` becomes, is public: if a pandas release moves them,
-    importing this module fails, rather than rules going unchecked.
-    """
-    if not isinstance(rule, str):
-        raise SyntaxError('it is not text')
-    text = rule.strip()
-    if len(text.splitlines()) > 1:
-        raise SyntaxError('it has more than one line')
-    return ast.parse(PandasExprVisitor(env=None, engine='python', parser='pandas').preparser(text), mode='eval')
-
-
 def _unreadable_rule(rule_id: Any, rule: Any, error: Exception) -> SQLExpressionError:
     overflowed = isinstance(error, (RecursionError, MemoryError))
-    reason = 'it is too long or too deeply nested' if overflowed else error.args[0]
+    reason = 'it is too long or too deeply nested' if overflowed else getattr(error, 'reason', error.args[0])
     return SQLExpressionError(f'Rule {rule_id} cannot be applied: {rule}\nIt cannot be read ({reason}). {_RULE_GUIDE}')
 
 
 def _check_rules(rules: Iterable[tuple[Any, Any]]) -> None:
-    """Refuses a set of rules, each an id and its text, when one of them is not written in the rule language."""
-    checked = set()
+    """Refuses a set of rules, each an id and its text, when one of them is not written in the rule language.
+
+    What is checked is the expression pandas parses, which is not quite the text: pandas first replaces the names in
+    backticks, `@`, `&` and `|`. Its own parser does that here, so the two cannot read a rule differently. pandas also
+    takes each line for an expression, and splits lines where Python's parser does not, so a rule is one line.
+
+    Neither `PandasExprVisitor` nor `LOCAL_TAG`, the prefix `@` becomes, is public. If a pandas release moves or changes
+    them, importing this module or calling this function fails, and no rule is applied.
+    """
+    preparse = PandasExprVisitor(env=None, engine='python', parser='pandas').preparser
     for rule_id, rule in rules:
-        if not _has_condition(rule) or isinstance(rule, str) and rule in checked:
+        if not _has_condition(rule):
             continue
         try:
-            refused = _refused_part(_parse_rule(rule))
+            if not isinstance(rule, str):
+                raise SyntaxError('it is not text')
+            text = rule.strip()
+            if len(text.splitlines()) > 1:
+                raise SyntaxError('it has more than one line')
+            refused = _refused_part(ast.parse(preparse(text), mode='eval'))
             part = refused and ast.unparse(refused).replace(LOCAL_TAG, '@').replace('BACKTICK_QUOTED_STRING_', '')
-        except (SyntaxError, tokenize.TokenError, RecursionError, MemoryError) as e:
+        except (SyntaxError, ValueError, tokenize.TokenError, RecursionError, MemoryError) as e:
             raise _unreadable_rule(rule_id, rule, e) from e
         if part is not None:
             raise SQLExpressionError(f'Rule {rule_id} cannot be applied: {rule}\nIt uses {part}. {_RULE_GUIDE}')
-        checked.add(rule)
 
 
 def apply_rule(df: pd.DataFrame, rules: Iterable[dict], target_columns: list[str] | None = None, include_once: bool = True,
@@ -1426,8 +1413,9 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
         list of pandas.DataFrame: The results of applying rules to the input `df`
 
     Raises:
-        SQLExpressionError: A rule is not written in the rule language. No rule is applied, whatever `raise_exceptions` says.
-            With `raise_exceptions`, also a rule that turns out to be too long for pandas when it is run.
+        SQLExpressionError: A rule is not written in the rule language, whatever `raise_exceptions` says. No rule is applied.
+            With `raise_exceptions`, also a rule that passes that check and is too long for pandas. The rules ahead of it
+            have been applied by then.
     """
     target_columns = target_columns or ['value']
     df_rules = df_rules.reset_index(drop=True)
