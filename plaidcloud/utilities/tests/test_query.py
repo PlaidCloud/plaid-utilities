@@ -1185,6 +1185,11 @@ class TestTableWithoutCreating(unittest.TestCase):
             Table(self.conn, self.TABLE_ID, create_on_missing=False, columns=self.COLUMNS)
         self.assertEqual(self.requests(), ['table'])
 
+    def test_id_given_columns_is_looked_up_once(self):
+        self.api.table.return_value = {'id': self.TABLE_ID}
+        Table(self.conn, self.TABLE_ID, create_on_missing=False, columns=self.COLUMNS)
+        self.assertEqual(self.requests(), ['table', 'touch', 'table_meta'])
+
     def test_id_with_columns_costs_no_extra_request(self):
         self.api.table_meta.return_value = self.COLUMNS
         tbl = self.conn.get_table(self.TABLE_ID, create_on_missing=False)

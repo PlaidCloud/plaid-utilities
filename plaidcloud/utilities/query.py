@@ -920,6 +920,7 @@ class Table(sqlalchemy.Table):
         if columns:
             if is_unchecked_id:
                 _refuse_unknown_id(_rpc, _project_id, table)
+                is_unchecked_id = False
             # Only try to create a physical table if columns have been defined
             _rpc.analyze.table.touch(project_id=_project_id, table_id=_table_id, meta=columns, overwrite=overwrite)
 
