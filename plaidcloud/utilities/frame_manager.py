@@ -2,20 +2,26 @@
 # coding=utf-8
 # vim: set filetype=python:
 
+import ast
 import csv
 import datetime
 import math
 import os
 import posixpath
 import sys
+import tokenize
 import traceback
+from collections.abc import Iterable
 from functools import wraps
 from io import BytesIO, StringIO
+from typing import Any
 
 import numpy as np
 import orjson as json
 import pandas as pd
 from pandas.api.types import is_string_dtype
+from pandas.core.computation.expr import PandasExprVisitor
+from pandas.core.computation.ops import LOCAL_TAG
 from plaidcloud.rpc import utc
 from plaidcloud.rpc.connection.jsonrpc import SimpleRPC
 from plaidcloud.rpc.rpc_connect import Connect
@@ -23,6 +29,7 @@ from plaidcloud.rpc.type_conversion import UnsupportedDtype, analyze_type, requi
 
 from plaidcloud.utilities import data_helpers as dh
 from plaidcloud.utilities.query import Connection, Table
+from plaidcloud.utilities.sql_expression import SQLExpressionError
 
 __author__ = 'Paul Morel'
 __maintainer__ = 'Paul Morel <paul.morel@tartansolutions.com>'
@@ -1180,7 +1187,96 @@ def compare(left_frame, right_frame, left_on, right_on=None):
     return pd.merge(left_frame, right_frame, left_on=left_on, right_on=right_on, how='outer')
 
 
-def apply_rule(df, rules, target_columns=None, include_once=True, show_rules=False):
+#: The tests a rule may call on a column, `region.isin([...])`: pandas' methods that answer true or false for each row.
+_RULE_TESTS = frozenset({
+    'between', 'duplicated', 'eq', 'ge', 'gt', 'isin', 'isna', 'isnull', 'le', 'lt', 'ne', 'notna', 'notnull',
+})
+#: What a rule may call on a column's text, `region.str.startswith(...)`: pandas' tests of text, then the tidying such
+#: a test is written with.
+_RULE_TEXT_METHODS = frozenset({
+    'contains', 'endswith', 'fullmatch', 'isalnum', 'isalpha', 'isdecimal', 'isdigit', 'islower', 'isnumeric', 'isspace',
+    'istitle', 'isupper', 'match', 'startswith',
+    'capitalize', 'casefold', 'lower', 'lstrip', 'removeprefix', 'removesuffix', 'replace', 'rstrip', 'slice', 'strip',
+    'title', 'upper', 'zfill',
+})
+_RULE_SYNTAX = (
+    ast.Expression, ast.Load, ast.List, ast.Tuple,
+    ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not, ast.Invert, ast.USub, ast.UAdd,
+    ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn,
+    ast.BinOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
+)
+_RULE_GUIDE = (
+    'A rule may use columns, text, numbers, `True` and `False`, lists, comparisons, `in`, `and`, `or`, `not` and arithmetic. '
+    f'After a column it may use {", ".join(f".{name}" for name in sorted(_RULE_TESTS))}, '
+    f'and for text {", ".join(f".str.{name}" for name in sorted(_RULE_TEXT_METHODS))}.'
+)
+
+
+def _has_condition(condition: Any) -> bool:
+    return condition is not None and str(condition) not in ('', 'nan')
+
+
+def _refused_part(node: ast.AST) -> ast.AST | None:
+    """The first part of a parsed rule that a rule may not use, or None."""
+    parts = list(ast.iter_child_nodes(node))
+    match node:
+        case ast.Name():
+            allowed = not node.id.startswith(LOCAL_TAG)
+        case ast.Constant():
+            allowed = node.value is None or isinstance(node.value, (str, int, float))
+        case ast.Call(func=ast.Attribute(value=ast.Attribute(value=column, attr='str'), attr=name)) if name in _RULE_TEXT_METHODS:
+            allowed, parts = True, [column, *node.args, *node.keywords]
+        case ast.Call(func=ast.Attribute(value=column, attr=name)) if name in _RULE_TESTS:
+            allowed, parts = True, [column, *node.args, *node.keywords]
+        case ast.keyword():
+            allowed = node.arg is not None and not any(isinstance(part, (ast.Name, ast.Call)) for part in ast.walk(node.value))
+        case _:
+            allowed = isinstance(node, _RULE_SYNTAX)
+    if not allowed:
+        return node
+    for part in parts:
+        refused = _refused_part(part)
+        if refused is not None:
+            return refused if isinstance(refused, (ast.expr, ast.keyword)) else node
+    return None
+
+
+def _unreadable_rule(rule_id: Any, rule: Any, error: Exception) -> SQLExpressionError:
+    overflowed = isinstance(error, (RecursionError, MemoryError))
+    reason = 'it is too long or too deeply nested' if overflowed else getattr(error, 'reason', error.args[0])
+    return SQLExpressionError(f'Rule {rule_id} cannot be applied: {rule}\nIt cannot be read ({reason}). {_RULE_GUIDE}')
+
+
+def _check_rules(rules: Iterable[tuple[Any, Any]]) -> None:
+    """Refuses a set of rules, each an id and its text, when one of them is not written in the rule language.
+
+    What is checked is the expression pandas parses, which is not quite the text: pandas first replaces the names in
+    backticks, `@`, `&` and `|`. Its own parser does that here, so the two cannot read a rule differently. pandas also
+    takes each line for an expression, and splits lines where Python's parser does not, so a rule is one line.
+
+    Neither `PandasExprVisitor` nor `LOCAL_TAG`, the prefix `@` becomes, is public. If a pandas release moves or changes
+    them, importing this module or calling this function fails, and no rule is applied.
+    """
+    preparse = PandasExprVisitor(env=None, engine='python', parser='pandas').preparser
+    for rule_id, rule in rules:
+        if not _has_condition(rule):
+            continue
+        try:
+            if not isinstance(rule, str):
+                raise SyntaxError('it is not text')
+            text = rule.strip()
+            if len(text.splitlines()) > 1:
+                raise SyntaxError('it has more than one line')
+            refused = _refused_part(ast.parse(preparse(text), mode='eval'))
+            part = refused and ast.unparse(refused).replace(LOCAL_TAG, '@').replace('BACKTICK_QUOTED_STRING_', '')
+        except (SyntaxError, ValueError, tokenize.TokenError, RecursionError, MemoryError) as e:
+            raise _unreadable_rule(rule_id, rule, e) from e
+        if part is not None:
+            raise SQLExpressionError(f'Rule {rule_id} cannot be applied: {rule}\nIt uses {part}. {_RULE_GUIDE}')
+
+
+def apply_rule(df: pd.DataFrame, rules: Iterable[dict], target_columns: list[str] | None = None, include_once: bool = True,
+               show_rules: bool = False) -> pd.DataFrame:
     """
     If include_once is True, then condition n+1 only applied to records left after condition n.
     Adding target column(s), plural, because we'd want to only run this operation once, even
@@ -1188,7 +1284,7 @@ def apply_rule(df, rules, target_columns=None, include_once=True, show_rules=Fal
 
     Args:
         df (pandas.DataFrame): The DataFrame to apply rules on
-        rules (list): A list of rules to apply
+        rules (iterable of dict): The rules to apply
         target_columns (list of str, optional): The target columns to apply rules on.
         include_once (bool, optional): Should records that match multiple rules
             be included ONLY once? Defaults to `True`
@@ -1196,7 +1292,12 @@ def apply_rule(df, rules, target_columns=None, include_once=True, show_rules=Fal
 
     Returns:
         pandas.DataFrame: The results of applying rules to the input `df`
+
+    Raises:
+        SQLExpressionError: A rule is not written in the rule language. No rule is applied.
     """
+    rules = list(rules)
+    _check_rules((number, rule.get('condition')) for number, rule in enumerate(rules, start=1))
     target_columns = target_columns or ['value']
     df_final = pd.DataFrame()
 
@@ -1226,9 +1327,9 @@ def apply_rule(df, rules, target_columns=None, include_once=True, show_rules=Fal
         rule_condition = rule.get('condition')
 
         # Find subset based on condition
-        if rule_condition is not None and rule_condition != '' and str(rule_condition) != 'nan':
+        if _has_condition(rule_condition):
             try:
-                df_subset = df[df['include'] == True].query(rule_condition, engine='python')
+                df_subset = df[df['include'] == True].query(rule_condition, engine='python', local_dict={}, global_dict={})
                 print('subset length: {}'.format(len(df[df['include'] == True])))
                 if show_rules:
                     df_subset['rule_number'] = str(rule_num)
@@ -1283,9 +1384,10 @@ def apply_rule(df, rules, target_columns=None, include_once=True, show_rules=Fal
     return df_final
 
 
-def apply_rules(df, df_rules, target_columns=None, include_once=True, show_rules=False,
-                verbose=True, unmatched_rule='UNMATCHED', condition_column='condition', iteration_column='iteration',
-                rule_id_column=None, logger=logger, raise_exceptions=False):
+def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[str] | None = None, include_once: bool = True,
+                show_rules: bool = False, verbose: bool = True, unmatched_rule: str = 'UNMATCHED',
+                condition_column: str = 'condition', iteration_column: str = 'iteration', rule_id_column: str | None = None,
+                logger: Any = logger, raise_exceptions: bool = False) -> list[pd.DataFrame]:
     """
     If include_once is True, then condition n+1 only applied to records left after condition n.
     Adding target column(s), plural, because we'd want to only run this operation once, even
@@ -1309,9 +1411,17 @@ def apply_rules(df, df_rules, target_columns=None, include_once=True, show_rules
 
     Returns:
         list of pandas.DataFrame: The results of applying rules to the input `df`
+
+    Raises:
+        SQLExpressionError: A rule is not written in the rule language, whatever `raise_exceptions` says. No rule is applied.
+            With `raise_exceptions`, also a rule that passes that check and is too long for pandas. The rules ahead of it
+            have been applied by then.
     """
     target_columns = target_columns or ['value']
     df_rules = df_rules.reset_index(drop=True)
+    if len(df_rules):
+        rule_ids = df_rules[rule_id_column] if rule_id_column in df_rules else df_rules.index
+        _check_rules(zip(rule_ids, df_rules[condition_column]))
     if iteration_column not in df_rules.columns:
         df_rules[iteration_column] = 1
 
@@ -1367,9 +1477,9 @@ def apply_rules(df, df_rules, target_columns=None, include_once=True, show_rules
                 logger.debug('iteration:{} - rule:{} - {}'.format(iteration, index, rule[condition_column]))
                 logger.debug('{} - input length'.format(input_length))
 
-            if rule[condition_column] is not None and rule[condition_column] != '' and str(rule[condition_column]) != 'nan':
+            if _has_condition(rule[condition_column]):
                 try:
-                    df_subset = df_subset.query(rule[condition_column])#, engine='python')
+                    df_subset = df_subset.query(rule[condition_column], local_dict={}, global_dict={})
                     if show_rules is True:
                         if include_once is True:
                             df.loc[list(df_subset.index), 'rule_number'] = list(map(write_rule_numbers, df.loc[list(df_subset.index), 'rule_number']))
@@ -1387,6 +1497,8 @@ def apply_rules(df, df_rules, target_columns=None, include_once=True, show_rules
                             if rule_id_column:
                                 df_subset.loc[list(df_subset.index), 'rule_id'] = rule[rule_id_column]
                 except Exception as e:
+                    if raise_exceptions and isinstance(e, (RecursionError, SyntaxError)):
+                        raise _unreadable_rule(rule.get(rule_id_column, index), rule[condition_column], e) from e
                     if raise_exceptions:
                         raise
                     df_subset = pd.DataFrame()

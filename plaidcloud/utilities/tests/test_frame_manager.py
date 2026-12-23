@@ -17,6 +17,7 @@ from plaidcloud.rpc.type_conversion import DTYPES, UnsupportedDtype
 
 from plaidcloud.utilities import frame_manager
 from plaidcloud.utilities.frame_manager import coalesce
+from plaidcloud.utilities.sql_expression import SQLExpressionError
 from plaidcloud.utilities.tests.pandas_3 import dtype_name, fails_on_pandas_3
 from plaidcloud.utilities.tests.test_query import make_connection, make_mock_rpc
 
@@ -720,6 +721,224 @@ class TestDownload(unittest.TestCase):
                 self.assertEqual(
                     download['df'].to_dict('records'), [{'city': 'East', 'n': 1}, {'city': 'Zürich', 'n': 2}]
                 )
+
+
+def rule_source() -> pd.DataFrame:
+    return pd.DataFrame({
+        'region': ['north', 'south', 'South ', ''],
+        'other': ['north', 'x', 'South ', 'y'],
+        'account': ['4000', '4100', '5000', '0099'],
+        'Cost Center': ['a', 'b', 'c', 'd'],
+        'R&D (net)': ['a', 'b', 'c', 'd'],
+        'amount': [1.5, -2.0, 3.0, 0.0],
+        'qty': [1, 2, 3, 4],
+        'flag': [True, False, True, False],
+        'day': pd.to_datetime(['2026-01-01', '2026-02-01', '2025-01-01', None]),
+    })
+
+
+def rows_matched_by_apply_rules(*rules: str) -> list[int]:
+    mapped, _ = frame_manager.apply_rules(
+        rule_source(), pd.DataFrame({'condition': rules, 'value': 'hit'}), verbose=False, raise_exceptions=True)
+    return mapped.index[mapped['value'] == 'hit'].tolist()
+
+
+def rows_matched_by_apply_rule(*rules: str) -> list[int]:
+    return sorted(frame_manager.apply_rule(rule_source(), [{'condition': rule, 'value': 'hit'} for rule in rules]).index)
+
+
+both_ways_to_apply = pytest.mark.parametrize('rows_matched', [rows_matched_by_apply_rules, rows_matched_by_apply_rule])
+
+
+@both_ways_to_apply
+@pytest.mark.parametrize('rule, rows', [
+    ('region == "north"', [0]),
+    ('`Cost Center` == "a"', [0]),
+    ('`R&D (net)` in ["a", "d"]', [0, 3]),
+    ('region != "north" and amount > 1', [2]),
+    ('(amount > 1) & (region == "north") | qty == 4', [0, 3]),
+    ('not flag', [1, 3]),
+    ('~flag', [1, 3]),
+    ('flag == True', [0, 2]),
+    ('region == None', []),
+    ('1 < amount <= 3', [0, 2]),
+    ('amount == -2', [1]),
+    ('region in ("north", "south")', [0, 1]),
+    ('region not in ["north", "south"]', [2, 3]),
+    ('region == other', [0, 2]),
+    ('region in other', [0, 2]),
+    ('amount * 2 + qty > 3', [0, 2, 3]),
+    ('qty // 2 == 1 or qty % 4 == 0 or qty ** 2 == 1', [0, 1, 2, 3]),
+    ('day > "2026-01-15"', [1]),
+    ('index > 1', [2, 3]),
+    ('region == "@north `x` | &"', []),
+    ('\u00a0region == "north"  # the north\n', [0]),
+    ('\u2028region == "north"\x1c', [0]),
+    ('region.isin(["north", "south"])', [0, 1]),
+    ('~region.isin(other)', [1, 3]),
+    ('amount.between(0, qty)', [2, 3]),
+    ('amount.between(0, 3, inclusive="neither")', [0]),
+    ('day.isnull()', [3]),
+    ('flag.duplicated()', [2, 3]),
+    ('day.notna() and amount.gt(-1)', [0, 2]),
+    ('region.str.startswith("s")', [1]),
+    ('`Cost Center`.str.contains("a|b")', [0, 1]),
+    ('region.str.contains("S", case=False, na=False, regex=False)', [1, 2]),
+    ('region.str.strip().str.lower() == "south"', [1, 2]),
+    ('region.str.upper().isin(["SOUTH"])', [1]),
+    ('account.str.slice(0, 2) == "40"', [0]),
+    ('account.str.replace("0", "").str.zfill(3) == "004"', [0]),
+])
+def test_a_rule_of_columns_values_comparisons_and_listed_tests_is_applied(rows_matched, rule, rows):
+    assert rows_matched(rule) == rows
+
+
+@both_ways_to_apply
+@pytest.mark.parametrize('rule, part', [
+    ('region != "" and @limit == 3', '@limit'),
+    ('region != "" and @region.isnull()', '@region'),
+    ('region != "" and __pd_eval_local_limit == 3', '@limit'),
+    ('account.str.len() == 4', 'account.str.len()'),
+    ('`Cost Center`.str.len() == 1', 'Cost_Center.str.len()'),
+    ('account.astype("int") > 4000', "account.astype('int')"),
+    ('amount > amount.mean()', 'amount.mean()'),
+    ('region.contains("n")', "region.contains('n')"),
+    ('region.str.isin(["north"])', 'region.str'),
+    ('abs(amount) > 1', 'abs(amount)'),
+    ('day.dt.year == 2026', 'day.dt.year'),
+    ('account.str[0] == "4"', 'account.str[0]'),
+    ('region if flag else other', 'region if flag else other'),
+    ('region == [r for r in other]', '[r for r in other]'),
+    ('region.isin(["north"], values=other)', 'values=other'),
+    ('region.str.contains("n", **{"na": False})', "**{'na': False}"),
+    ('region.isin(*["north"])', "*['north']"),
+    ('region == b"north"', "b'north'"),
+    ('qty ^ 1 == 0', 'qty ^ 1'),
+])
+def test_a_rule_that_uses_anything_else_is_refused(rows_matched, rule, part):
+    with pytest.raises(SQLExpressionError) as refused:
+        rows_matched(rule)
+    assert f'It uses {part}. A rule may use columns, ' in str(refused.value)
+
+
+@both_ways_to_apply
+@pytest.mark.parametrize('rule', [
+    'region ==', 'region = "north"', 'region == "north', '(region == "north"', '`region == "north"', ' ',
+    'region == "\0"',
+], ids=ascii)
+def test_a_rule_that_cannot_be_read_is_refused(rows_matched, rule):
+    with pytest.raises(SQLExpressionError, match=r'It cannot be read \('):
+        rows_matched(rule)
+
+
+def test_a_rule_holding_half_a_character_is_refused():
+    """In a list of rules only: pandas 3 cannot hold it in a table."""
+    with pytest.raises(SQLExpressionError, match=r'It cannot be read \('):
+        rows_matched_by_apply_rule('region == "\ud800"')
+
+
+@both_ways_to_apply
+@pytest.mark.parametrize('separator', [
+    '\n', '\r', '\r\n', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029'])
+def test_a_rule_of_more_than_one_line_is_refused(rows_matched, separator):
+    """Each of these ends a line for pandas, and most of them do not for Python's parser."""
+    for rule in (f'region != "a{separator}b"', f'region == "north"  # the{separator}north', f'(flag and{separator}qty == 1)'):
+        with pytest.raises(SQLExpressionError, match=r'It cannot be read \(it has more than one line\)'):
+            rows_matched(rule)
+
+
+@both_ways_to_apply
+@pytest.mark.parametrize('rule', [['region == "north"'], {'region': 'north'}, 5, pd.NA])
+def test_a_rule_that_is_not_text_is_refused(rows_matched, rule):
+    with pytest.raises(SQLExpressionError, match=r'^Rule \d cannot be applied: .*\nIt cannot be read \(it is not text\)'):
+        rows_matched(rule)
+
+
+@both_ways_to_apply
+@pytest.mark.parametrize('rule', [
+    ' + '.join(['qty'] * 3000) + ' > 0', 'not ' * 20000 + 'flag', 'abs(' + ' + '.join(['qty'] * 500) + ') > 1',
+], ids=['parsed', 'nested', 'refused'])
+def test_a_rule_too_long_or_nested_to_check_is_refused(rows_matched, rule):
+    with pytest.raises(SQLExpressionError, match=r'It cannot be read \(it is too long or too deeply nested\)'):
+        rows_matched(rule)
+
+
+def test_a_rule_too_long_for_pandas_is_one_that_cannot_be_read():
+    with pytest.raises(SQLExpressionError, match=r'^Rule 1 cannot be applied: qty(.*\n)It cannot be read \(it is too long'):
+        rows_matched_by_apply_rules('flag', ' or '.join(['qty == 1'] * 3000))
+    with mock.patch.object(pd.DataFrame, 'query', side_effect=SyntaxError('too many nested parentheses')), \
+            pytest.raises(SQLExpressionError, match=r'It cannot be read \(too many nested parentheses\)'):
+        rows_matched_by_apply_rules('flag')
+
+
+@pytest.mark.parametrize('raise_exceptions', [True, False])
+def test_a_refusal_names_the_rule_and_leaves_nothing_applied(raise_exceptions):
+    source = rule_source()
+    rules = pd.DataFrame({
+        'id': ['A0001', 'B0002'], 'condition': ['region == "north"', 'account.str.len() == 4'], 'value': 'hit', 'iteration': [1, 2]})
+    with pytest.raises(SQLExpressionError) as refused:
+        frame_manager.apply_rules(source, rules, rule_id_column='id', verbose=False, raise_exceptions=raise_exceptions)
+    assert str(refused.value).startswith('Rule B0002 cannot be applied: account.str.len() == 4\n')
+    assert '.isin' in str(refused.value) and '.str.startswith' in str(refused.value)
+    assert '`True` and `False`' in str(refused.value), 'a rule cannot write true and false'
+    pd.testing.assert_frame_equal(source, rule_source())
+
+
+def test_apply_rule_refuses_before_it_applies_the_rules_ahead():
+    source = rule_source()
+    with pytest.raises(SQLExpressionError, match='^Rule 2 cannot be applied: abs'):
+        frame_manager.apply_rule(source, [{'condition': 'flag', 'value': 'a'}, {'condition': 'abs(amount) > 1', 'value': 'b'}])
+    pd.testing.assert_frame_equal(source, rule_source())
+
+
+def test_apply_rule_takes_its_rules_from_a_generator():
+    matched = frame_manager.apply_rule(rule_source(), ({'condition': rule, 'value': 'hit'} for rule in ['flag']))
+    assert matched.index.tolist() == [0, 2]
+
+
+def test_a_rule_on_a_missing_column_still_matches_nothing_unless_exceptions_are_raised():
+    rules = pd.DataFrame({'condition': ['missing == "north"', 'region == "north"'], 'value': ['a', 'b']})
+    mapped, _ = frame_manager.apply_rules(rule_source(), rules, verbose=False)
+    assert mapped['value'].tolist() == ['b', '', '', '']
+    with pytest.raises(pd.errors.UndefinedVariableError, match='missing'):
+        frame_manager.apply_rules(rule_source(), rules, verbose=False, raise_exceptions=True)
+
+
+@pytest.mark.parametrize('blank', [None, '', 'nan', np.nan])
+def test_a_blank_rule_still_matches_every_row(blank):
+    mapped, _ = frame_manager.apply_rules(
+        rule_source(), pd.DataFrame({'condition': [blank], 'value': 'hit'}), verbose=False, raise_exceptions=True)
+    assert mapped['value'].tolist() == ['hit'] * 4
+
+
+def test_every_listed_test_answers_for_each_row():
+    """True or false, or the text of a column's own text."""
+    column = rule_source()['region']
+    arguments = {
+        'between': ('a', 'z'), 'isin': (['north'],), 'replace': ('n', 's'), 'zfill': (9,),
+        **dict.fromkeys(('eq', 'ge', 'gt', 'le', 'lt', 'ne', 'contains', 'endswith', 'fullmatch', 'match', 'startswith',
+                         'removeprefix', 'removesuffix'), ('n',)),
+    }
+    for owner, names in ((column, frame_manager._RULE_TESTS), (column.str, frame_manager._RULE_TEXT_METHODS)):
+        for name in names:
+            answer = getattr(owner, name)(*arguments.get(name, ()))
+            assert answer.index.equals(column.index), name
+            assert answer.map(type).isin([bool] if owner is column else [bool, str]).all(), name
+
+
+def test_an_empty_set_of_rules_needs_no_columns():
+    mapped, _ = frame_manager.apply_rules(rule_source(), pd.DataFrame(), verbose=False)
+    assert mapped['value'].tolist() == [''] * 4
+
+
+@pytest.mark.parametrize('name', ['include_once', 'of_the_module'])
+def test_a_rule_is_given_the_frame_and_nothing_else(name):
+    """Not what the function that runs it holds, nor its module, whatever the check lets through."""
+    rule = f'region != "" and @{name} == True'
+    with mock.patch.object(frame_manager, '_check_rules'), mock.patch.object(frame_manager, 'of_the_module', True, create=True):
+        assert rows_matched_by_apply_rule(rule) == []
+        with pytest.raises(pd.errors.UndefinedVariableError, match=name):
+            rows_matched_by_apply_rules(rule)
 
 
 if __name__ == '__main__':
