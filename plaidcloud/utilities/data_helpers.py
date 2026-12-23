@@ -85,21 +85,29 @@ def is_text_dtype(dtype: object) -> bool:
     return str(dtype) in ('object', 'str')
 
 
+def _is_pandas_3_text(dtype: Any) -> bool:
+    return str(dtype.categories.dtype if isinstance(dtype, pd.CategoricalDtype) else dtype) == 'str'
+
+
 def hold_text_as_object(df: pd.DataFrame) -> None:
     """Changes each column of text in `df`, in place, to what pandas 2 holds: `object`, and None where text is missing.
 
-    pandas 3 holds text as `str`, where a missing value is nan. No column is `str` on pandas 2. Columns are set by position
-    because names can repeat.
+    pandas 3 holds text as `str`, where a missing value is nan. No column is `str` on pandas 2. A categorical column stays
+    one, with its categories as `object`. Columns are set by position because names can repeat.
     """
     for position, dtype in enumerate(df.dtypes):
-        if str(dtype) == 'str':
-            cells = df.iloc[:, position].astype(object)
-            df.isetitem(position, cells.where(cells.notna(), None))
+        if _is_pandas_3_text(dtype):
+            cells = df.iloc[:, position]
+            if isinstance(dtype, pd.CategoricalDtype):
+                cells = cells.cat.rename_categories(dtype.categories.astype(object))
+            else:
+                cells = cells.astype(object).where(cells.notna(), None)
+            df.isetitem(position, cells)
 
 
 def text_as_object(df: pd.DataFrame) -> pd.DataFrame:
     """`df` as `hold_text_as_object` leaves it: a copy where that changes a column, and otherwise `df` itself."""
-    if any(str(dtype) == 'str' for dtype in df.dtypes):
+    if any(map(_is_pandas_3_text, df.dtypes)):
         df = df.copy()
         hold_text_as_object(df)
     return df

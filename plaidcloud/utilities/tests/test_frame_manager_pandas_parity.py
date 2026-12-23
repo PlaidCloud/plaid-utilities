@@ -195,6 +195,27 @@ def test_a_text_condition_that_does_not_say_what_missing_text_is_cannot_run(cond
         apply_rules_raising(sales_frame(), pd.DataFrame({'condition': [condition], 'value': ['hit']}))
 
 
+def test_a_condition_reads_categorical_text_as_it_reads_text():
+    sales = pd.DataFrame({'region': pd.Categorical(['north', 'south', None])})
+    mapped, _ = apply_rules_raising(sales, pd.DataFrame({'condition': ['region.str.isupper() == False'], 'value': ['hit']}))
+    assert list(mapped['value']) == ['hit', 'hit', '']
+    with pytest.raises(ValueError):
+        apply_rules_raising(sales, pd.DataFrame({'condition': ['region.str.startswith("n")'], 'value': ['hit']}))
+
+
+@pytest.mark.parametrize('condition, matched', [
+    ('region.eq(area)', [0, 2]),
+    ('region.ne(area)', [1, 3]),
+    ('region.str.isupper() == False', [0, 1, 3]),
+    ('region.str.startswith("n")', []),
+    ('not region.str.startswith("n")', []),
+])
+def test_a_single_rule_tells_missing_text_from_blank_text(condition, matched):
+    """The last two cannot run where text is missing, which `apply_rule` logs before it passes over the rule."""
+    sales = sales_frame().assign(area=['north', 'x', None, 'y'])
+    assert sorted(frame_manager.apply_rule(sales, [{'condition': condition, 'value': 'hit'}]).index) == matched
+
+
 @pytest.mark.parametrize('held, written, dtype', [
     ('int8', 1000, 'int16'), ('int8', 1000.0, 'int16'), ('int8', 0.5, 'float64'), ('uint8', -1, 'int16'), ('int32', 2**40, 'int64'), ('int8', np.nan, 'float64'),
 ])
@@ -516,10 +537,28 @@ def test_summarize_keeps_the_rows_whose_key_is_missing_in_a_group_of_their_own(k
     assert dict(zip(summary['key'], summary['amount'])) == dict(zip(groups, [4, 2]))
 
 
+@pytest.mark.parametrize('keys, groups', [
+    ([1, None, 1], {'1': 4, 'nan': 2}),
+    ([True, None, True], {'True': 4, 'nan': 2}),
+    (pd.to_datetime(['2026-01-01', None, '2026-01-01']), {'2026-01-01': 4}),
+    (pd.to_timedelta(['1 days', None, '1 days']), {'1 days': 4}),
+])
+@pytest.mark.filterwarnings('ignore:The default of observed=False:FutureWarning')
+def test_summarize_names_a_categorical_key_and_drops_a_missing_time(keys, groups):
+    summary = frame_manager.summarize(pd.DataFrame({'key': pd.Categorical(keys), 'amount': [1, 2, 3]}), 'key', 'amount')
+    assert dict(zip(summary['key'], summary['amount'])) == groups
+
+
 @pytest.mark.parametrize('spans', [pd.to_timedelta(['1 days', '2 days']), pd.to_datetime(['1970-01-02', '1970-01-03'])])
-def test_summarize_totals_times_in_nanoseconds(spans):
-    summary = frame_manager.summarize(pd.DataFrame({'key': ['a', 'a'], 'span': spans}), 'key', 'span')
-    assert list(summary['span']) == [3 * 24 * 60 * 60 * 10**9]
+def test_summarize_totals_times_in_nanoseconds_unless_the_caller_chose_seconds(spans):
+    frame = pd.DataFrame({'key': ['a', 'a'], 'span': spans, 'seconds': spans.as_unit('s')})
+    summary = frame_manager.summarize(frame, 'key', ['span', 'seconds'])
+    assert (list(summary['span']), list(summary['seconds'])) == ([3 * 24 * 60 * 60 * 10**9], [3 * 24 * 60 * 60])
+
+
+def test_summarize_takes_a_time_too_far_off_for_nanoseconds():
+    summary = frame_manager.summarize(pd.DataFrame({'key': ['a'], 'at': [datetime(3000, 1, 1)]}), 'key', 'at')
+    assert list(summary['key']) == ['a']
 
 
 @pytest.mark.parametrize('counts', [[1, 2], [1, None]])

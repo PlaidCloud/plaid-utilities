@@ -1319,6 +1319,8 @@ def apply_rule(df: pd.DataFrame, rules: Iterable[dict], target_columns: list[str
     for column in target_columns:
         df[column] = ''
 
+    dh.hold_text_as_object(df)
+
     def exclude_matched(include, match):
         """
         Exclude if matched, or if previously excluded
@@ -2409,10 +2411,31 @@ def coalesce(first_col: pd.Series, *subsequent_cols: pd.Series, **kwargs: Iterab
 def _as_group_names(cells: pd.Series) -> pd.Series:
     """`cells` as text, a missing one as the name of its null (`nan`, `NaT`) so that its rows stay in a group.
 
-    pandas 2 does this in `astype(str)`, where pandas 3 keeps the cell missing."""
-    names = cells.astype(str).astype(object)
+    pandas 2 does this in `astype(str)`, except that it leaves a missing categorical time without a name. pandas 3 leaves
+    every missing cell without one, and names whole number categories as floats when a cell is missing."""
+    if isinstance(cells.dtype, pd.CategoricalDtype):
+        categories = pd.Series(cells.cat.categories)
+        names = cells.cat.codes.map(dict(enumerate(categories.astype(str)))).astype(object)
+        if categories.dtype.kind in 'mM':
+            return names
+    else:
+        names = cells.astype(str).astype(object)
     names[cells.isna()] = [str(cell) for cell in cells[cells.isna()]]
     return names
+
+
+_UNIT_OF_TIMES_READ = pd.Series([datetime.timedelta()]).dt.unit
+
+
+def _in_nanoseconds_if_read_by_pandas(times: pd.Series) -> pd.Series:
+    """`times` in nanoseconds if they are in the unit pandas picks for itself, which is microseconds on pandas 3, so that a
+    total is the number it is on pandas 2. Times in any other unit, or too far off for nanoseconds, are left as they are."""
+    if times.dt.unit != _UNIT_OF_TIMES_READ:
+        return times
+    try:
+        return times.dt.as_unit('ns')
+    except (pd.errors.OutOfBoundsDatetime, pd.errors.OutOfBoundsTimedelta):
+        return times
 
 
 def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_columns: str | list[str]) -> pd.DataFrame:
@@ -2461,7 +2484,7 @@ def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_col
                 df[col] = _as_group_names(df[col])
             else:
                 if df[col].dtype.kind in 'mM':
-                    df[col] = df[col].dt.as_unit('ns')
+                    df[col] = _in_nanoseconds_if_read_by_pandas(df[col])
                 df[col] = df[col].fillna(0)
                 try:
                     # Prefer int if it's possible to convert to it.
