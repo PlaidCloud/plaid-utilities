@@ -1011,7 +1011,7 @@ _mark_starrocks_unsupported(
 
 class sql_numericize(GenericFunction):
     name = 'numericize'
-    inherit_cache = False
+    inherit_cache = True
 
 
 def _numericize(text: ColumnElement, first_match: Callable[..., ColumnElement], *replace_every: str | int) -> ColumnElement:

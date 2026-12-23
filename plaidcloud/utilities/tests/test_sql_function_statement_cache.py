@@ -7,6 +7,7 @@ set to True, a second statement of the same shape silently runs the first one's 
 """
 
 from contextlib import suppress
+from datetime import date
 from itertools import chain
 from typing import Any
 
@@ -23,8 +24,7 @@ from plaidcloud.utilities import sqlalchemy_functions as sf
 
 CLASSES = sorted((c for c in walk_subclasses(ClauseElement) if c.__module__ == sf.__name__), key=lambda c: c.__name__)
 CACHED = [c for c in CLASSES if c.__dict__.get('inherit_cache')]
-#: numericize reads no value either, so its False costs a compile and nothing else.
-UNCACHED = [c for c in CLASSES if c not in CACHED and c is not sf.sql_numericize]
+UNCACHED = [c for c in CLASSES if c not in CACHED]
 
 
 def _caching_dialect(name: str) -> Dialect:
@@ -47,6 +47,8 @@ DIALECTS = [_caching_dialect(name) for name in sorted(
 VALUES = {
     sqlalchemy.Text: ['day', 'month', 'cosine', 'l2', 'date', '(?i)a', '', None],
     sqlalchemy.Integer: [2, 0, -3, None],
+    sqlalchemy.Float: [1.5, 0.0, None],
+    sqlalchemy.Date: [date(2026, 1, 31), None],
 }
 
 
@@ -54,8 +56,9 @@ def _argument_lists(count: int) -> list[list[list[Any]]]:
     """Lists of `count` arguments, grouped by shape: in a group only the values differ, and each argument takes them all."""
     groups = [[[None] * count]]
     for type_, values in VALUES.items():
-        bound = [sqlalchemy.bindparam(None, value, type_, unique=True) for value in values * 2]
-        groups.append([bound[start:start + count] for start in range(len(values))])
+        groups.append([
+            [sqlalchemy.bindparam(None, values[(first + place) % len(values)], type_, unique=True) for place in range(count)]
+            for first in range(len(values))])
     return groups
 
 
