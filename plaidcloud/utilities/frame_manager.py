@@ -237,7 +237,10 @@ def get_project_variables(token, uri, project_id):
     return {pv['id']: pv['value'] for pv in project_vars}
 
 
-def download(tables, configuration=None, retries=5, conn=None, clean=False, **kwargs):
+def download(
+    tables: list[dict], configuration: dict | None = None, retries: int = 5, conn: Connection | None = None,
+    clean: bool = False, **kwargs: object
+) -> list[dict] | bool:
     """This replaces the old get_tables() that was client-specific.
     It opens a connection to Analyze and then
     accepts a set of tables and saves them off to a local location.
@@ -358,7 +361,7 @@ def download(tables, configuration=None, retries=5, conn=None, clean=False, **kw
         elif len(df.columns) == 0:
             logger.exception('Table {0} downloaded 0 records!'.format(table_path))
         else:
-            if clean and query:
+            if clean and query is not None:
                 # Use the old cleaning process for things other than the full query.
                 clean_df = dh.clean_frame(df)
             else:
