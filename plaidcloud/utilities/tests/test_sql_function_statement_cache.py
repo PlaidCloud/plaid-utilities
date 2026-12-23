@@ -76,7 +76,7 @@ def _sent(function: type[ClauseElement], arguments: list[Any], dialect: Dialect,
     return (compiled.string, compiled.positiontup, parameters), cache_hit is dialect.CACHE_HIT
 
 
-def _call(function: type[ClauseElement], arguments: list[Any], dialect: Dialect) -> str:
+def _describe_call(function: type[ClauseElement], arguments: list[Any], dialect: Dialect) -> str:
     return f'{function.__name__}({", ".join(repr(getattr(a, "value", a)) for a in arguments)}) on {dialect.name}'
 
 
@@ -90,11 +90,11 @@ def _assert_reused_sql_is_right(function: type[ClauseElement], most_arguments: i
             for arguments in same_shape:
                 expected, _ = _sent(function, arguments, dialect, None)
                 actual, reused = _sent(function, arguments, dialect, cache)
-                assert actual == expected, f'{_call(function, arguments, dialect)} ran the SQL of other values'
+                assert actual == expected, f'{_describe_call(function, arguments, dialect)} ran the SQL of other values'
                 if isinstance(expected, str):
                     refusals.append(expected)
                     continue
-                assert reused or not compiled_before, f'{_call(function, arguments, dialect)} was compiled again'
+                assert reused or not compiled_before, f'{_describe_call(function, arguments, dialect)} was compiled again'
                 compiled_before = True
         assert cache or all(r.startswith('CompileError(') for r in refusals), \
             f'{function.__name__} takes none of the arguments tried on {dialect.name}: {refusals[-1]}'
