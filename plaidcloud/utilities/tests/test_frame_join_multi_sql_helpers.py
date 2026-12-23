@@ -463,7 +463,7 @@ class TestExpressionAliasExposure(unittest.TestCase):
         # A pathological alias named like a builtin must not shadow the builtin.
         clash = {'func': self.b}
         safe = get_safe_dict(self.tables, tables_by_alias=clash)
-        self.assertIs(safe['func'], sqlalchemy.func)
+        self.assertIsInstance(safe['func'], type(sqlalchemy.func))
 
 
 if __name__ == '__main__':

@@ -537,6 +537,46 @@ class TestExpressionSandboxAllows(unittest.TestCase):
         self.assertIsInstance(result, sqlalchemy.sql.selectable.Subquery)
 
 
+class TestExpressionSandboxFunctionsAndKeywords(unittest.TestCase):
+
+    def setUp(self):
+        self.safe = se.get_safe_dict([_table()])
+
+    def assert_refused(self, expr, reason):
+        with self.subTest(expr=expr), self.assertRaisesRegex(se.SQLExpressionError, reason):
+            se.eval_expression(expr, {}, [_table()])
+
+    def test_each_evaluation_has_its_own_func(self):
+        self.assertIsInstance(self.safe['func'], type(sqlalchemy.func))
+        self.assertIsNot(self.safe['func'], sqlalchemy.func)
+        self.assertIsNot(self.safe['func'], se.get_safe_dict([_table()])['func'])
+
+    def test_attributes_of_func_itself_are_refused(self):
+        self.assertIn('opts', se._FUNCTION_GENERATOR_ATTRS)
+        for name in se._FUNCTION_GENERATOR_ATTRS:
+            for func in ('func', 'func.pkg', '(func,)[0]'):
+                self.assert_refused(f'{func}.{name}', f"Access to attribute '{name}' is not permitted")
+
+    def test_a_column_may_share_a_name_with_an_attribute_of_func(self):
+        table = sqlalchemy.Table('t', sqlalchemy.MetaData(), sqlalchemy.Column('opts', sqlalchemy.Integer))
+        self.assertIs(se.eval_expression('table.opts', {}, [table]), table.c.opts)
+
+    def test_keyword_names_follow_the_attribute_rule(self):
+        for name in ('_private', '__private__'):
+            self.assert_refused(f'func.coalesce(table.a, {name}=1)', f"Keyword argument '{name}' is not permitted")
+
+    def test_unpacked_keywords_are_refused(self):
+        self.assert_refused('func.coalesce(table.a, **table)', 'Keyword argument .* is not permitted')
+
+    def test_ordinary_functions_and_keywords_pass(self):
+        for expr in (
+            'func.sum(table.a)', "func._if(table.a > 1, 'y', 'n')", 'func.pkg.name(table.a)',
+            'case((table.a == 1, 1), else_=0)', 'v(1, type_=integer)', 'func.coalesce(table.a, 0, type_=integer)',
+        ):
+            with self.subTest(expr=expr):
+                se.eval_expression(expr, {}, [_table()])
+
+
 if __name__ == '__main__':
     unittest.main()
 
