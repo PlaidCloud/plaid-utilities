@@ -2862,6 +2862,12 @@ class TestApplyRules(TestSQLExpression):
             self.apply(df_rules, include_once=False)
         self.assertIn('R0002', str(raised.exception))
 
+    def test_a_rule_holding_a_statement_is_refused(self):
+        rule = "get_column(table, 'combo') == sqlalchemy.literal_column('(SELECT 1)')"
+        for include_once in (True, False):
+            with self.subTest(include_once=include_once), self.assertRaisesRegex(se.SQLExpressionError, 'SELECT 1'):
+                self.apply(self.rules(rule), include_once=include_once)
+
     def test_null_predicate_raises(self):
         """`str(None)` is the non-empty 'None', so emptiness alone would miss it."""
         with self.assertRaises(se.SQLExpressionError) as raised:

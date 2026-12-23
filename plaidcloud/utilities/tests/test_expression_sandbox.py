@@ -604,6 +604,33 @@ class TestRawSqlSplice(unittest.TestCase):
             with self.subTest(opstring=opstring), self.assertRaises(se.SQLExpressionError):
                 self._eval("get_column(table, 'a').op({!r})(1)".format(opstring))
 
+    def test_a_rule_is_held_to_the_same_check(self):
+        for rule in (
+            "get_column(table, 'a') == sqlalchemy.literal_column('(SELECT 1)')",
+            "and_(get_column(table, 'a') == 1, get_column(table, 'b').op('OR')(1))",
+        ):
+            with self.subTest(rule=rule), self.assertRaises(se.SQLExpressionError):
+                se.eval_rule(rule, {}, [_table()])
+
+    def test_the_from_inside_extract_is_not_a_table(self):
+        for body in ('EXTRACT(YEAR FROM a)', 'extract( month from a ) * 12', 'EXTRACT(YEAR FROM a) - EXTRACT(YEAR FROM b)'):
+            expression = 'sqlalchemy.literal_column({!r})'.format(body)
+            with self.subTest(body=body):
+                self.assertEqual(body, str(self._eval(expression)))
+                self.assertEqual(body, str(se.eval_rule(expression, {}, [_table()])))
+
+    def test_a_table_reached_around_extract_is_refused(self):
+        for body in (
+            'EXTRACT(YEAR FROM (SELECT secret FROM vault))',
+            'EXTRACT(YEAR FROM a) FROM vault',
+            '(SELECT EXTRACT(YEAR FROM secret) FROM vault)',
+            'EXTRACT(YEAR FROM a) UNION SELECT secret FROM vault',
+            'my_extract(YEAR FROM a)',
+            'EXTRACT(FROM vault)',
+        ):
+            with self.subTest(body=body), self.assertRaises(se.SQLExpressionError):
+                self._eval('sqlalchemy.literal_column({!r})'.format(body))
+
     def test_ordinary_literal_columns_and_operators_pass(self):
         for expression in (
             "sqlalchemy.literal_column('1')",

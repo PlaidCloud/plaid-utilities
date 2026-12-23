@@ -462,6 +462,7 @@ def _assert_safe_expression(source, safe_dict=None):
 filter_nulls = curry(valfilter, lambda v: v is not None)
 
 _SQL_STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
+_EXTRACT_FIELD_FROM = re.compile(r'\bextract\s*\(\s*[a-z_]+\s+from\b', re.IGNORECASE)
 _SPLICE_KEYWORDS = re.compile(
     r'\b(?:select|from|union|intersect|except|insert|update|delete|drop|create|alter|merge|with|values|into|join)\b',
     re.IGNORECASE)
@@ -473,13 +474,14 @@ def _assert_no_raw_sql_splice(compiled) -> None:
 
     `_assert_safe_expression` polices names, never the strings handed to them, and `literal_column` is
     allowed because the product uses it. Its body reaches the statement verbatim, so one that reads another
-    table sits outside any row filter the enclosing query carries.
+    table sits outside any row filter the enclosing query carries. The FROM of `EXTRACT(YEAR FROM x)` names a
+    value, not a table, so it alone is allowed; what follows it is still checked.
     """
     if not isinstance(compiled, sqlalchemy.sql.ClauseElement):
         return
     for node in visitors.iterate(compiled):
         if isinstance(node, sqlalchemy.sql.elements.ColumnClause) and node.is_literal:
-            body = _SQL_STRING_LITERAL.sub('', str(node.name))
+            body = _EXTRACT_FIELD_FROM.sub('(', _SQL_STRING_LITERAL.sub('', str(node.name)))
             if "'" in body or ';' in body or '--' in body or '/*' in body or '#' in body or _SPLICE_KEYWORDS.search(body):
                 raise SQLExpressionError(
                     'Error in expression:\n    literal_column({!r}) may not contain a statement or subquery.'.format(str(node.name)))
@@ -2312,6 +2314,7 @@ def eval_rule(rule: str, variables: dict, tables: list, extra_keys=None, disable
         raise SQLExpressionError(
             f'Error in rule evaluation:\n{rule}\n' + str(e)
         )
+    _assert_no_raw_sql_splice(result)
     if reason := several_values_reason(result):
         raise SQLExpressionError(f'Error in rule evaluation:\n{rule}\n{reason}')
     return result
