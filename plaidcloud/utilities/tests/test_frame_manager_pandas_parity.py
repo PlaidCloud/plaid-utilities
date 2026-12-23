@@ -4,7 +4,7 @@ pandas 3 renames the dtype of a text column, reads a missing text value back as 
 So these compare values, nulls, the order of rows and what reaches the warehouse, never a dtype or which null it is.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from io import BytesIO, StringIO
 from unittest import mock
 
@@ -380,11 +380,11 @@ class Warehouse:
 
 COLUMN_DTYPES = [
     ('text', 'text'), ('no_text', 'text'), ('number', 'numeric'), ('whole', 'bigint'), ('whole_or_null', 'bigint'),
-    ('flag', 'boolean'), ('moment', 'timestamp'), ('took', 'interval'),
+    ('flag', 'boolean'), ('moment', 'timestamp'),
 ]
 
 
-def every_kind_of_column():
+def every_kind_of_column_a_save_takes():
     return pd.DataFrame({
         'text': ['a', None, '', 'nan'],
         'no_text': [None, None, None, None],
@@ -393,15 +393,13 @@ def every_kind_of_column():
         'whole_or_null': pd.array([1, None, 3, 4], dtype='Int64'),
         'flag': [True, False, True, False],
         'moment': pd.to_datetime(['2026-01-01 10:20:30', None, '2025-01-01 00:00:00', '1999-12-31 23:59:59']),
-        'took': pd.to_timedelta(['1 days', None, '00:00:01', '0']),
     })
 
 
 @pytest.mark.parametrize('append', [False, True])
 def test_save_creates_the_table_and_loads_every_value_and_null(append):
-    """What it sends, which a warehouse may still refuse: Databend and StarRocks both refuse a duration sent this way."""
     warehouse = Warehouse()
-    frame_manager.save(every_kind_of_column(), '/reports/monthly', conn=warehouse.connection, append=append)
+    frame_manager.save(every_kind_of_column_a_save_takes(), '/reports/monthly', conn=warehouse.connection, append=append)
 
     assert (warehouse.created['path'], warehouse.created['name']) == ('/reports', 'monthly')
     assert [(column['id'], column['dtype']) for column in warehouse.created['columns']] == COLUMN_DTYPES
@@ -415,7 +413,6 @@ def test_save_creates_the_table_and_loads_every_value_and_null(append):
         'whole_or_null': [1, None, 3, 4],
         'flag': [True, False, True, False],
         'moment': [datetime(2026, 1, 1, 10, 20, 30), None, datetime(2025, 1, 1), datetime(1999, 12, 31, 23, 59, 59)],
-        'took': [timedelta(days=1), None, timedelta(seconds=1), timedelta(0)],
     }
 
 
@@ -425,7 +422,7 @@ def test_save_creates_the_table_and_loads_every_value_and_null(append):
 ])
 def test_save_replaces_the_table_unless_told_to_append(options, passed_on):
     connection = make_connection()
-    frame = every_kind_of_column()
+    frame = every_kind_of_column_a_save_takes()
     with mock.patch.object(connection, 'bulk_insert_dataframe') as bulk_insert:
         frame_manager.save(frame, 'monthly', conn=connection, **options)
     table, loaded = bulk_insert.call_args.args
@@ -440,14 +437,14 @@ def test_save_without_a_connection_uses_the_configured_project():
         mock.patch.object(frame_manager, 'Connect', return_value=mock.Mock(project_id='configured')),
         mock.patch.object(frame_manager, 'Connection', return_value=warehouse.connection) as connection,
     ):
-        frame_manager.save(every_kind_of_column(), 'monthly')
+        frame_manager.save(every_kind_of_column_a_save_takes(), 'monthly')
     connection.assert_called_once_with(project='configured')
     assert warehouse.created['name'] == 'monthly'
 
 
 def test_save_without_a_connection_or_a_configuration_returns_false():
     with mock.patch.object(frame_manager, 'Connect', side_effect=FileNotFoundError('plaid.conf')):
-        assert frame_manager.save(every_kind_of_column(), 'monthly') is False
+        assert frame_manager.save(every_kind_of_column_a_save_takes(), 'monthly') is False
 
 
 @pytest.mark.parametrize('values, written', [

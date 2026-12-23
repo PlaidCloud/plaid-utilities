@@ -1311,6 +1311,15 @@ class TestBulkInsertDataframe(unittest.TestCase):
         self.conn.bulk_insert_dataframe(self.tbl, pd.DataFrame())
         self.rpc.analyze.table.create_data_load.assert_not_called()
 
+    def test_durations_are_refused_by_column_before_anything_is_staged(self):
+        took = pd.Series(pd.to_timedelta(['1 days', None]))
+        for unit in ('ns', 'us'):
+            with self.subTest(unit=unit):
+                df = pd.DataFrame({'a': [1.0, 2.0], 'took': took.astype(f'timedelta64[{unit}]')})
+                with self.assertRaisesRegex(NotImplementedError, r"column\(s\) \['took'\]"):
+                    self.conn.bulk_insert_dataframe(self.tbl, df)
+        self.rpc.analyze.table.create_data_load.assert_not_called()
+
     def test_parquet_path_invoked(self):
         df = pd.DataFrame({'a': [1.0, 2.0], 'b': ['x', 'y']})
         self.rpc.analyze.table.create_data_load.return_value = {
