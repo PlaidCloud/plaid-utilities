@@ -1,4 +1,5 @@
 # coding=utf-8
+import datetime
 import functools
 import importlib.util
 import unittest
@@ -3125,6 +3126,29 @@ class TestTextConstant(unittest.TestCase):
     def test_braces_stay_text_when_variables_are_disabled(self):
         with self.assertRaisesRegex(se.SQLExpressionError, r"it is '\{flag\}'"):
             se.constant_from_clause('{flag}', None, sqlalchemy.Boolean, 'c', {'flag': 'true'}, disable_variables=True)
+
+    def test_dates_and_times_are_cast_from_text(self):
+        for dtype, text in (('date', '2026-01-31'), ('timestamp', '2026-01-31 10:20:30'), ('time', '10:20:30')):
+            for name, statement in self.statements(dtype, text).items():
+                for dialect_name, dialect in self.DIALECTS.items():
+                    with self.subTest(dtype=dtype, statement=name, dialect=dialect_name):
+                        self.assertIn(f"CAST('{text}' AS ", self.literal(statement, dialect).replace('try_cast', 'CAST'))
+                        self.assertEqual(list(self.parameterised(statement, dialect)[1].values()), [text])
+
+    def test_dates_and_times_are_written(self):
+        moment = datetime.datetime(2026, 1, 31, 10, 20, 30)
+        for dtype, constant, value in (
+            ('date', '2026-01-31', moment.date()), ('timestamp', '2026-01-31 10:20:30', moment),
+            ('time', '10:20:30', moment.time()), ('date', '{year}-01-31', moment.date()),
+        ):
+            with self.subTest(dtype=dtype, constant=constant):
+                self.assertEqual(self.written(dtype, constant, {'year': 2026}), [value] * 6)
+
+    def test_an_interval_is_not_cast_to_the_datetime_that_stores_it(self):
+        for name, statement in self.statements('interval', '01:30:00').items():
+            for dialect_name in ('starrocks', 'snowflake'):
+                with self.subTest(statement=name, dialect=dialect_name), self.assertRaises(TypeError):
+                    self.parameterised(statement, self.DIALECTS[dialect_name])
 
     def test_a_blank_or_missing_constant_is_no_constant(self):
         table = se.get_table_rep('t', [{'source': 'c', 'dtype': 'boolean'}], 'main')

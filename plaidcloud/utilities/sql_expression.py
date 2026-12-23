@@ -757,14 +757,21 @@ def _constant_literal(
 ) -> sqlalchemy.BindParameter:
     """A target column's constant, bound so that it renders as a parameter and with `literal_binds`.
 
-    Only a string has variables applied and is bound as the column's type. A boolean type binds no string, so on a
-    boolean column the text must be `true` or `false`, and is bound as that boolean. A number or boolean is bound
-    as its own type, for the caller to cast, because a string type cannot render one as a literal.
+    Only a string has variables applied. It is bound as the column's type unless that type cannot take it: on a
+    boolean column the text must be `true` or `false`, and is bound as that boolean, and on a date, timestamp or time
+    column it is bound as text. A number or boolean is bound as its own type, because a string type cannot render one
+    as a literal. The caller casts whatever is not bound as the column's type.
+
+    An interval's text stays bound as an interval: on Databricks plaid's interval type reads the text itself, and on
+    StarRocks and Snowflake the cast would be to a datetime, which '01:30:00' is not.
     """
     if not isinstance(constant, str):
         return sqlalchemy.literal(constant)
     text = constant if disable_variables else apply_variables(constant, variables)
-    if not isinstance(sqlalchemy.types.to_instance(column_type), sqlalchemy.Boolean):
+    affinity = sqlalchemy.types.to_instance(column_type)._type_affinity
+    if issubclass(affinity, (sqlalchemy.Date, sqlalchemy.DateTime, sqlalchemy.Time)):
+        return sqlalchemy.literal(text)
+    if not issubclass(affinity, sqlalchemy.Boolean):
         return sqlalchemy.literal(text, type_=column_type)
     boolean = _BOOLEAN_CONSTANTS.get(text.strip().lower())
     if boolean is None:
@@ -1800,7 +1807,7 @@ def get_insert_query(target_table: sqlalchemy.Table, target_columns: list[dict],
 def get_update_value(tc: dict, table: sqlalchemy.Table, dtype_map: dict[str, str], variables: dict | None) -> tuple[bool, object]:
     """returns (include, val) where val should be used in the query if include is True, but filtered out if not
 
-    A constant is read as in `constant_from_clause`, but only a number or boolean is cast.
+    A constant is read as in `constant_from_clause`, but cast only when it is not bound as the column's own type.
     """
     dtype = dtype_map.get(tc['source'], 'text')
     if dtype == 'text':
@@ -1815,9 +1822,9 @@ def get_update_value(tc: dict, table: sqlalchemy.Table, dtype_map: dict[str, str
     if tc.get('nullify'):
         return (True, None)
     if has_constant(tc):
-        column_type = sqlalchemy_from_dtype(dtype)
+        column_type = sqlalchemy.types.to_instance(sqlalchemy_from_dtype(dtype))
         constant = _constant_literal(tc['constant'], column_type, tc['source'], variables)
-        return (True, constant if isinstance(constant.value, str) else sqlalchemy.cast(constant, column_type))
+        return (True, constant if constant.type is column_type else sqlalchemy.cast(constant, column_type))
     if tc.get('expression'):
         return (True, conditional_empty_string_fn(
             eval_expression(tc['expression'].strip(), variables, [table], value_type=sqlalchemy_from_dtype(dtype))))
