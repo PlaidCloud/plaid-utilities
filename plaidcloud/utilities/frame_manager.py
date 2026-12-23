@@ -1419,7 +1419,9 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
     """
     target_columns = target_columns or ['value']
     df_rules = df_rules.reset_index(drop=True)
-    _check_rules((rule.get(rule_id_column, index), rule[condition_column]) for index, rule in df_rules.iterrows())
+    if len(df_rules):
+        rule_ids = df_rules[rule_id_column] if rule_id_column in df_rules else df_rules.index
+        _check_rules(zip(rule_ids, df_rules[condition_column]))
     if iteration_column not in df_rules.columns:
         df_rules[iteration_column] = 1
 

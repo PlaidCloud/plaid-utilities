@@ -824,11 +824,17 @@ def test_a_rule_that_uses_anything_else_is_refused(rows_matched, rule, part):
 @both_ways_to_apply
 @pytest.mark.parametrize('rule', [
     'region ==', 'region = "north"', 'region == "north', '(region == "north"', '`region == "north"', ' ',
-    'region == "\0"', 'region == "\ud800"',
+    'region == "\0"',
 ], ids=ascii)
 def test_a_rule_that_cannot_be_read_is_refused(rows_matched, rule):
     with pytest.raises(SQLExpressionError, match=r'It cannot be read \('):
         rows_matched(rule)
+
+
+def test_a_rule_holding_half_a_character_is_refused():
+    """In a list of rules only: pandas 3 cannot hold it in a table."""
+    with pytest.raises(SQLExpressionError, match=r'It cannot be read \('):
+        rows_matched_by_apply_rule('region == "\ud800"')
 
 
 @both_ways_to_apply
