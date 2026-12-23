@@ -566,7 +566,7 @@ def test_summarize_leaves_a_time_too_far_off_for_nanoseconds_in_its_own_unit():
     assert rows(summary) == [(0, 'a', 32_503_680_000)]
 
 
-def test_summarize_reads_a_date_too_far_off_for_pandas_2():
+def test_summarize_reads_a_date_too_far_off_for_nanoseconds():
     """pandas 2.3 holds it as a Python date, which is counted. pandas 3 holds it in microseconds, which are totalled."""
     summary = frame_manager.summarize(pd.DataFrame({'key': ['a'], 'at': [datetime(3000, 1, 1)]}), 'key', 'at')
     assert rows(summary) == [(0, 'a', 32_503_680_000_000_000 if ON_PANDAS_3 else 1)]

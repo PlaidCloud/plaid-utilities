@@ -2402,22 +2402,6 @@ def coalesce(first_col: pd.Series, *subsequent_cols: pd.Series, **kwargs: Iterab
     return result
 
 
-def _as_group_names(cells: pd.Series) -> pd.Series:
-    """`cells` as text, a missing one as the name of its null (`nan`, `NaT`) so that its rows stay in a group.
-
-    pandas 2 does this in `astype(str)`, except that it leaves a missing categorical time without a name. pandas 3 leaves
-    every missing cell without one, and names whole number categories as floats when a cell is missing."""
-    if isinstance(cells.dtype, pd.CategoricalDtype):
-        categories = pd.Series(cells.cat.categories)
-        names = cells.cat.codes.map(dict(enumerate(categories.astype(str)))).astype(object)
-        if categories.dtype.kind in 'mM':
-            return names
-    else:
-        names = cells.astype(str).astype(object)
-    names[cells.isna()] = [str(cell) for cell in cells[cells.isna()]]
-    return names
-
-
 def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_columns: str | list[str]) -> pd.DataFrame:
     """Group and aggregate DataFrame based on parameters and data types.
 
@@ -2428,6 +2412,11 @@ def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_col
     summed, and object columns are only aggregated by count of unique items.
     Times and durations are totalled in nanoseconds, whatever unit they are held
     in, unless one is too far off for nanoseconds.
+
+    A group is named by its value as text, and a missing value by its null (`nan`,
+    `NaT`), except a missing categorical time, whose rows are dropped. Categories
+    are named before they are looked up, as pandas 3 would name 1 as `1.0` when a
+    cell is missing.
 
     Args:
         df (`pandas.DataFrame`): The DataFrame to summarize
@@ -2459,23 +2448,26 @@ def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_col
             df[col] = df[col].fillna('')
             if col in summarize_columns:
                 agg_map[col] = pd.Series.nunique
-        else:
-            if col in group_by_columns:
-                # All columns used in the groupby must be converted to string
-                # because of how this function is intended to be used.
-                df[col] = _as_group_names(df[col])
+        elif col in group_by_columns:
+            cells = df[col]
+            needs_null_name = cells.isna()
+            if isinstance(col_dtype, pd.CategoricalDtype):
+                categories = pd.Series(cells.cat.categories)
+                names = cells.cat.codes.map(dict(enumerate(categories.astype(str)))).astype(object)
+                needs_null_name &= categories.dtype.kind not in 'mM'
             else:
-                if df[col].dtype.kind in 'mM':
-                    with contextlib.suppress(pd.errors.OutOfBoundsDatetime, pd.errors.OutOfBoundsTimedelta):
-                        df[col] = df[col].dt.as_unit('ns')
-                df[col] = df[col].fillna(0)
-                try:
-                    # Prefer int if it's possible to convert to it.
-                    df[col] = df[col].astype(int)
-                except ValueError:
-                    # It can't be converted to int. Let it be.
-                    pass
-                agg_map[col] = 'sum'
+                names = cells.astype(str).astype(object)
+            names[needs_null_name] = [str(cell) for cell in cells[needs_null_name]]
+            df[col] = names
+        else:
+            if col_dtype.kind in 'mM':
+                with contextlib.suppress(pd.errors.OutOfBoundsDatetime, pd.errors.OutOfBoundsTimedelta):
+                    df[col] = df[col].dt.as_unit('ns')
+            df[col] = df[col].fillna(0)
+            # Prefer int if it's possible to convert to it.
+            with contextlib.suppress(ValueError):
+                df[col] = df[col].astype(int)
+            agg_map[col] = 'sum'
 
     return df.groupby(group_by_columns).agg(agg_map).reset_index()
 
