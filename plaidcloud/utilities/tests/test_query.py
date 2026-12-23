@@ -25,6 +25,7 @@ from plaidcloud.utilities.query import (
     UDFParams,
     _get_table_id,
 )
+from plaidcloud.utilities.tests.pandas_3 import fails_on_pandas_3
 
 __author__ = "Pat Buxton"
 __copyright__ = "Copyright 2026, Tartan Solutions, Inc"
@@ -828,6 +829,7 @@ class TestExecute(unittest.TestCase):
         self.assertIsInstance(df, pd.DataFrame)
         self.assertEqual(list(df['a']), [1, 2])
 
+    @fails_on_pandas_3('a missing text value is returned as nan, not None')
     def test_execute_return_df_keeps_text_as_the_query_returned_it(self):
         rows = [
             {'city': 'East', 'note': None, 'n': 1},
