@@ -24,10 +24,7 @@ def rows(frame):
     return [tuple(None if pd.isna(value) else value for value in row) for row in frame.itertuples(name=None)]
 
 
-# ---------------------------------------------------------------------------
-# apply_rules
-# ---------------------------------------------------------------------------
-def sales():
+def sales_frame():
     return pd.DataFrame({'region': ['north', 'south', None, ''], 'amount': [1.5, -2.0, 3.0, 0.0]})
 
 
@@ -35,13 +32,13 @@ def rule_table(**columns):
     return pd.DataFrame({'condition': ['region == "north"', 'amount > 1'], 'value': ['N', 'big']} | columns)
 
 
-def apply_rules(rules, source=None, **options):
-    return frame_manager.apply_rules(sales() if source is None else source, rules, **({'raise_exceptions': True} | options))
+def apply_rules_raising(source, rules, **options):
+    return frame_manager.apply_rules(source, rules, raise_exceptions=True, **options)
 
 
 @pytest.mark.parametrize('verbose', [True, False])
 def test_a_record_takes_the_first_rule_it_matches(verbose):
-    mapped, summary = apply_rules(rule_table(), verbose=verbose, unmatched_rule='NONE')
+    mapped, summary = apply_rules_raising(sales_frame(), rule_table(), verbose=verbose, unmatched_rule='NONE')
     assert list(mapped.columns) == ['region', 'amount', 'log', 'value']
     assert rows(mapped) == [
         (0, 'north', 1.5, '', 'N'),
@@ -61,7 +58,7 @@ def test_a_record_takes_the_first_rule_it_matches(verbose):
 @pytest.mark.parametrize('verbose', [True, False])
 def test_a_record_can_take_every_rule_it_matches(verbose):
     rules = rule_table(condition=['amount > 1', 'region == "north"'], value=['big', 'N'])
-    mapped, summary = apply_rules(rules, include_once=False, verbose=verbose)
+    mapped, summary = apply_rules_raising(sales_frame(), rules, include_once=False, verbose=verbose)
     assert rows(mapped) == [
         (0, 'north', 1.5, '', 'big'),
         (2, None, 3.0, '', 'big'),
@@ -76,27 +73,27 @@ def test_a_record_can_take_every_rule_it_matches(verbose):
     (False, ['region', 'amount', 'include', 'log', 'value']),
 ])
 def test_rules_change_the_frame_they_are_given(include_once, columns_left):
-    source = sales()
-    mapped, _ = apply_rules(rule_table(), source, include_once=include_once)
+    source = sales_frame()
+    mapped, _ = apply_rules_raising(source, rule_table(), include_once=include_once)
     assert (mapped is source) == include_once
     assert list(source.columns) == columns_left
 
 
 def test_no_record_matching_any_rule_leaves_the_columns_and_no_rows():
-    mapped, summary = apply_rules(rule_table(condition=['amount > 98', 'amount > 99']), include_once=False)
+    mapped, summary = apply_rules_raising(sales_frame(), rule_table(condition=['amount > 98', 'amount > 99']), include_once=False)
     assert list(mapped.columns) == ['region', 'amount', 'log', 'value']
     assert rows(mapped) == []
     assert rows(summary[['input_records', 'matched_records']]) == [(0, 4, 0), (1, 4, 0), (2, 0, 0)]
 
 
 def test_rules_stop_once_every_record_is_taken():
-    mapped, summary = apply_rules(rule_table(condition=['amount > -9', 'amount > 1']))
+    mapped, summary = apply_rules_raising(sales_frame(), rule_table(condition=['amount > -9', 'amount > 1']))
     assert list(mapped['value']) == ['N', 'N', 'N', 'N']
     assert rows(summary[['input_records', 'matched_records']]) == [(0, 4, 4), (1, 0, 0)]
 
 
 def test_a_source_without_rows_stays_without_rows():
-    mapped, _ = apply_rules(rule_table(), sales().iloc[:0])
+    mapped, _ = apply_rules_raising(sales_frame().iloc[:0], rule_table())
     assert list(mapped.columns) == ['region', 'amount', 'log', 'value']
     assert rows(mapped) == []
 
@@ -104,7 +101,7 @@ def test_a_source_without_rows_stays_without_rows():
 def test_each_iteration_offers_every_record_again_in_iteration_order():
     """Iterations 8 and 1, because a set of small numbers is already in order unless one is a multiple of its size."""
     rules = rule_table(id=['A', 'B'], iteration=[8, 1])
-    mapped, summary = apply_rules(rules, show_rules=True, rule_id_column='id')
+    mapped, summary = apply_rules_raising(sales_frame(), rules, show_rules=True, rule_id_column='id')
     assert rows(mapped[['rule_number', 'rule_id', 'value']]) == [
         (0, '1, 0', 'B, A', 'N'),
         (1, '', '', ''),
@@ -117,14 +114,14 @@ def test_each_iteration_offers_every_record_again_in_iteration_order():
 
 def test_rules_are_read_from_the_named_columns_and_numbered_by_position():
     rules = pd.DataFrame({'rule_text': ['region == "north"', 'amount > 1'], 'step': [8, 1], 'value': ['N', 'big']}, index=[7, 3])
-    mapped, summary = apply_rules(rules, condition_column='rule_text', iteration_column='step', show_rules=True)
+    mapped, summary = apply_rules_raising(sales_frame(), rules, condition_column='rule_text', iteration_column='step', show_rules=True)
     assert rows(mapped[['rule_number', 'value']]) == [(0, '1, 0', 'N'), (1, '', ''), (2, '1', 'big'), (3, '', '')]
     assert rows(summary[['step', 'rule_text', 'rule']]) == [
         (0, 1, 'amount > 1', None), (1, 1, None, 'UNMATCHED'), (2, 8, 'region == "north"', None), (3, 8, None, 'UNMATCHED')]
 
 
 def test_rule_details_name_the_rule_a_record_took():
-    mapped, _ = apply_rules(rule_table(id=['A', 'B']), show_rules=True, rule_id_column='id')
+    mapped, _ = apply_rules_raising(sales_frame(), rule_table(id=['A', 'B']), show_rules=True, rule_id_column='id')
     assert list(mapped.columns) == ['region', 'amount', 'log', 'rule_number', 'rule', 'rule_id', 'value']
     assert rows(mapped[['rule_number', 'rule', 'rule_id']]) == [
         (0, '0', '', 'A'), (1, '', '', ''), (2, '1', '', 'B'), (3, '', '', '')]
@@ -132,7 +129,7 @@ def test_rule_details_name_the_rule_a_record_took():
 
 def test_rule_details_without_a_rule_id_column_hold_the_index_of_the_record():
     """Not a rule's id, as the name suggests. This is what it does today."""
-    mapped, _ = apply_rules(rule_table(), show_rules=True)
+    mapped, _ = apply_rules_raising(sales_frame(), rule_table(), show_rules=True)
     assert rows(mapped[['rule_number', 'rule_id']]) == [(0, '0', 0), (1, '', 1), (2, '1', 2), (3, '', 3)]
 
 
@@ -140,19 +137,19 @@ def test_rule_details_without_a_rule_id_column_hold_the_index_of_the_record():
 @fails_on_pandas_3('the index of the record is written into a text column', TypeError)
 def test_rule_details_when_a_record_can_take_every_rule(options, rule_ids):
     """`rule_number` is then the index of the record, not of the rule. This is what it does today."""
-    mapped, _ = apply_rules(rule_table(id=['A', 'B']), include_once=False, show_rules=True, **options)
+    mapped, _ = apply_rules_raising(sales_frame(), rule_table(id=['A', 'B']), include_once=False, show_rules=True, **options)
     assert rows(mapped[['rule_number', 'rule', 'value']]) == [(0, 0, '', 'N'), (0, 0, '', 'big'), (2, 2, '', 'big')]
     assert list(mapped['rule_id']) == rule_ids
 
 
 def test_every_target_column_is_written():
     rules = rule_table(value=['N', 'big'], account=['4000', '5000'])
-    mapped, _ = apply_rules(rules, target_columns=['value', 'account'])
+    mapped, _ = apply_rules_raising(sales_frame(), rules, target_columns=['value', 'account'])
     assert rows(mapped[['value', 'account']]) == [(0, 'N', '4000'), (1, '', ''), (2, 'big', '5000'), (3, '', '')]
 
 
 def test_a_target_column_the_source_has_keeps_its_values_where_no_rule_matches():
-    mapped, _ = apply_rules(rule_table(), sales().assign(value=['a', None, 'c', 'd']))
+    mapped, _ = apply_rules_raising(sales_frame().assign(value=['a', None, 'c', 'd']), rule_table())
     assert list(mapped.columns) == ['region', 'amount', 'value', 'log']
     assert rows(mapped[['value']]) == [(0, 'N'), (1, None), (2, 'big'), (3, 'd')]
 
@@ -165,20 +162,20 @@ def test_a_target_column_the_source_has_keeps_its_values_where_no_rule_matches()
                                                AssertionError)),
 ])
 def test_a_rule_without_a_value_leaves_the_target_blank(blank):
-    mapped, summary = apply_rules(rule_table(value=['N', blank]))
+    mapped, summary = apply_rules_raising(sales_frame(), rule_table(value=['N', blank]))
     assert rows(mapped[['value']]) == [(0, 'N'), (1, ''), (2, ''), (3, '')]
     assert list(summary['matched_records']) == [1, 1, 2]
 
 
 @fails_on_pandas_3('a number is written into a text column', TypeError)
 def test_a_rule_can_write_a_number():
-    mapped, _ = apply_rules(rule_table(value=[1, 2]))
+    mapped, _ = apply_rules_raising(sales_frame(), rule_table(value=[1, 2]))
     assert rows(mapped[['value']]) == [(0, 1), (1, ''), (2, 2), (3, '')]
 
 
 @pytest.mark.parametrize('blank', [None, '', np.nan, 'nan'])
 def test_a_rule_without_a_condition_takes_every_record_left(blank):
-    mapped, _ = apply_rules(rule_table(condition=['region == "north"', blank]))
+    mapped, _ = apply_rules_raising(sales_frame(), rule_table(condition=['region == "north"', blank]))
     assert list(mapped['value']) == ['N', 'big', 'big', 'big']
 
 
@@ -198,20 +195,20 @@ def test_a_rule_without_a_condition_takes_every_record_left(blank):
     ('region.str.contains("o", na=False)', [0, 1]),
 ])
 def test_a_condition_tells_missing_text_from_blank_text(condition, matched):
-    mapped, _ = apply_rules(pd.DataFrame({'condition': [condition], 'value': ['hit']}))
+    mapped, _ = apply_rules_raising(sales_frame(), pd.DataFrame({'condition': [condition], 'value': ['hit']}))
     assert mapped.index[mapped['value'] == 'hit'].tolist() == matched
 
 
 def test_a_rule_that_cannot_run_is_raised():
     with pytest.raises(pd.errors.UndefinedVariableError, match="name 'missing' is not defined"):
-        apply_rules(rule_table(condition=['missing == 1', 'amount > 1']))
+        apply_rules_raising(sales_frame(), rule_table(condition=['missing == 1', 'amount > 1']))
 
 
 @pytest.mark.parametrize('show_rules, logged', [(True, "<name 'missing' is not defined ::: >"), (False, '')])
 def test_a_rule_that_cannot_run_is_logged_and_passed_over(show_rules, logged):
     logger = mock.Mock()
-    mapped, summary = apply_rules(
-        rule_table(condition=['missing == 1', 'amount > 1']), show_rules=show_rules, raise_exceptions=False, logger=logger)
+    mapped, summary = frame_manager.apply_rules(
+        sales_frame(), rule_table(condition=['missing == 1', 'amount > 1']), show_rules=show_rules, logger=logger)
     assert rows(mapped[['value', 'log']]) == [(0, 'big', logged), (1, '', logged), (2, 'big', logged), (3, '', logged)]
     assert list(summary['matched_records']) == [0, 2, 2]
     logger.exception.assert_called_once_with(
@@ -219,18 +216,16 @@ def test_a_rule_that_cannot_run_is_logged_and_passed_over(show_rules, logged):
 
 
 def test_every_rule_that_cannot_run_is_logged():
-    mapped, _ = apply_rules(rule_table(condition=['missing == 1', 'absent == 1']), show_rules=True, raise_exceptions=False, logger=mock.Mock())
+    mapped, _ = frame_manager.apply_rules(
+        sales_frame(), rule_table(condition=['missing == 1', 'absent == 1']), show_rules=True, logger=mock.Mock())
     assert set(mapped['log']) == {"<name 'absent' is not defined ::: <name 'missing' is not defined ::: >>"}
 
 
-# ---------------------------------------------------------------------------
-# lookup and distinct
-# ---------------------------------------------------------------------------
-def orders():
+def orders_frame():
     return pd.DataFrame({'code': ['a', None, '', 'b', 'z'], 'n': [1, 2, 3, 4, 5]})
 
 
-def names():
+def names_frame():
     return pd.DataFrame({
         'code': ['a', None, '', 'b', 'b'],
         'name': ['A', 'missing', 'blank', 'first', None],
@@ -240,7 +235,7 @@ def names():
 
 @pytest.mark.parametrize('on', ['code', ['code']])
 def test_lookup_keeps_every_record_and_matches_missing_and_blank_keys(on):
-    assert rows(frame_manager.lookup(orders(), names().drop(columns='n'), on)) == [
+    assert rows(frame_manager.lookup(orders_frame(), names_frame().drop(columns='n'), on)) == [
         (0, 'a', 1, 'A'),
         (1, None, 2, 'missing'),
         (2, '', 3, 'blank'),
@@ -250,17 +245,17 @@ def test_lookup_keeps_every_record_and_matches_missing_and_blank_keys(on):
 
 
 def test_lookup_matches_a_missing_key_whichever_null_it_is():
-    found = frame_manager.lookup(orders().assign(code=['a', np.nan, '', 'b', 'z']), names(), 'code', keep_columns=['name'])
+    found = frame_manager.lookup(orders_frame().assign(code=['a', np.nan, '', 'b', 'z']), names_frame(), 'code', keep_columns=['name'])
     assert list(found['name'][:4]) == ['A', 'missing', 'blank', 'first']
 
 
 def test_lookup_can_take_the_last_of_several_matches():
-    found = frame_manager.lookup(orders(), names(), 'code', keep_columns=['name'], keep='last')
+    found = frame_manager.lookup(orders_frame(), names_frame(), 'code', keep_columns=['name'], keep='last')
     assert rows(found[['name']]) == [(0, 'A'), (1, 'missing'), (2, 'blank'), (3, None), (4, None)]
 
 
 def test_lookup_suffixes_a_column_both_frames_have():
-    assert list(frame_manager.lookup(orders(), names(), 'code').columns) == ['code', 'n_x', 'name', 'n_y']
+    assert list(frame_manager.lookup(orders_frame(), names_frame(), 'code').columns) == ['code', 'n_x', 'name', 'n_y']
 
 
 @pytest.mark.parametrize('options', [
@@ -271,14 +266,14 @@ def test_lookup_suffixes_a_column_both_frames_have():
     {'keep_columns': ['code', 'name'], 'exclude_duplicate_columns': True},
 ])
 def test_lookup_can_leave_out_columns_but_never_the_key(options):
-    found = frame_manager.lookup(orders().assign(year=2026), names(), 'code', **options)
+    found = frame_manager.lookup(orders_frame().assign(year=2026), names_frame(), 'code', **options)
     assert list(found.columns) == ['code', 'n', 'year', 'name']
     assert rows(found)[:2] == [(0, 'a', 1, 2026, 'A'), (1, None, 2, 2026, 'missing')]
 
 
 @pytest.mark.parametrize('left_on, right_on', [('code', 'key'), (['code'], ['key'])])
 def test_lookup_drops_the_looked_up_key_when_it_has_another_name(left_on, right_on):
-    found = frame_manager.lookup(orders(), names().rename(columns={'code': 'key'}), left_on, right_on, keep_columns=['name'])
+    found = frame_manager.lookup(orders_frame(), names_frame().rename(columns={'code': 'key'}), left_on, right_on, keep_columns=['name'])
     assert list(found.columns) == ['code', 'n', 'name']
     assert rows(found)[1:3] == [(1, None, 2, 'missing'), (2, '', 3, 'blank')]
 
@@ -308,7 +303,7 @@ def test_lookup_keeps_the_column_of_the_source_when_the_key_shares_its_name():
 
 def test_lookup_can_match_two_columns_to_one_key():
     source = pd.DataFrame({'debit': ['a', 'a', None], 'credit': ['a', 'b', None]})
-    found = frame_manager.lookup(source, names().rename(columns={'code': 'key'}), ['debit', 'credit'], ['key', 'key'],
+    found = frame_manager.lookup(source, names_frame().rename(columns={'code': 'key'}), ['debit', 'credit'], ['key', 'key'],
                                  keep_columns=['name'])
     assert list(found.columns) == ['debit', 'credit', 'name']
     assert rows(found) == [(0, 'a', 'a', 'A'), (1, 'a', 'b', None), (2, None, None, 'missing')]
@@ -317,18 +312,18 @@ def test_lookup_can_match_two_columns_to_one_key():
 @fails_on_pandas_3('a text column holds one kind of null, so the two missing keys are one', AssertionError)
 def test_lookup_repeats_a_record_when_its_missing_key_is_looked_up_as_both_none_and_nan():
     lookup_frame = pd.DataFrame({'code': ['a', None, np.nan], 'name': ['A', 'none', 'nan']})
-    found = frame_manager.lookup(orders()[['code']][:2], lookup_frame, 'code')
+    found = frame_manager.lookup(orders_frame()[['code']][:2], lookup_frame, 'code')
     assert rows(found) == [(0, 'a', 'A'), (1, None, 'none'), (2, None, 'nan')]
 
 
 def test_lookup_changes_neither_frame():
-    source, lookup_frame = orders(), names().rename(columns={'code': 'key'})
+    source, lookup_frame = orders_frame(), names_frame().rename(columns={'code': 'key'})
     frame_manager.lookup(source, lookup_frame, 'code', 'key', keep_columns=['name'])
-    pd.testing.assert_frame_equal(source, orders())
-    pd.testing.assert_frame_equal(lookup_frame, names().rename(columns={'code': 'key'}))
+    pd.testing.assert_frame_equal(source, orders_frame())
+    pd.testing.assert_frame_equal(lookup_frame, names_frame().rename(columns={'code': 'key'}))
 
 
-def repeats():
+def repeats_frame():
     return pd.DataFrame({'code': ['a', None, None, '', 'a', 'a'], 'n': [1, 2, 2, 2, 1, 3]})
 
 
@@ -340,8 +335,8 @@ def repeats():
     ({'columns': ['n'], 'keep': 'last'}, [3, 4, 5]),
 ])
 def test_distinct_treats_missing_text_as_a_value_and_blank_text_as_another(options, kept):
-    unique = frame_manager.distinct(repeats(), **options)
-    assert rows(unique) == [rows(repeats())[position] for position in kept]
+    unique = frame_manager.distinct(repeats_frame(), **options)
+    assert rows(unique) == [rows(repeats_frame())[position] for position in kept]
 
 
 def test_distinct_on_several_columns_takes_none_and_nan_for_one_value():
@@ -356,14 +351,11 @@ def test_distinct_on_one_column_takes_none_and_nan_for_two_values():
 
 
 def test_distinct_in_place_changes_the_frame_and_returns_nothing():
-    frame = repeats()
+    frame = repeats_frame()
     assert frame_manager.distinct(frame, inplace=True) is None
     assert list(frame.index) == [0, 1, 3, 5]
 
 
-# ---------------------------------------------------------------------------
-# save
-# ---------------------------------------------------------------------------
 class Warehouse:
     """A connection that keeps what a save sends: the table it creates, and the Parquet file it loads."""
 

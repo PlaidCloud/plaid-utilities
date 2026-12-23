@@ -90,7 +90,7 @@ jobs:
         run: |
           echo 'pandas>=3,<4' > "${RUNNER_TEMP}/pandas-3.txt"
           uv pip install --system --overrides "${RUNNER_TEMP}/pandas-3.txt" -e .[test]
-          python -c 'import pandas; print(pandas.__version__); assert pandas.__version__ >= "3"'
+          python -c 'import pandas; print(pandas.__version__); assert pandas.__version__.startswith("3.")'
       # A test marked fails_on_pandas_3 has to fail here, so fixing what it covers means removing the mark.
       - name: Perform Tests
         run: |
