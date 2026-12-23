@@ -41,6 +41,9 @@ _NA_VALUES = ('-1.#IND', '1.#QNAN', '1.#IND', '-1.#QNAN', '#N/A N/A', '#N/A',
               'N/A', 'n/a', '#NA', 'NULL', 'null', 'NaN', '-NaN', 'nan',
               '-nan', '')
 
+_MISSING_TABLE = ('Table {!r} does not exist in the project. Check the name or id, and that this is the right '
+                  'project, or create the table first.')
+
 class UDFParams(NamedTuple):
     source_by_name: dict[str, "Table"]
     sources: list["Table"]
@@ -803,7 +806,7 @@ class Connection:
     def get_dimension(self, dimension_name):
         return self.dims.get_dimension(name=dimension_name, replace=False).hierarchy_table()
 
-    def get_table(self, table_name, create_on_missing=True):
+    def get_table(self, table_name: str, create_on_missing: bool = True) -> "Table":
         return Table(self, table_name, create_on_missing=create_on_missing)
 
     def _load_udf_params(self) -> "UDFParams | None":
@@ -854,19 +857,22 @@ class Table(sqlalchemy.Table):
     # or as a declarative object
     _conn = None
 
-    def __new__(cls, conn, table, metadata=None, create_on_missing=True, columns=None, overwrite=False):
+    def __new__(cls, conn: Connection, table: str, metadata: sqlalchemy.MetaData | None = None,
+                create_on_missing: bool = True, columns: list[dict] | None = None, overwrite: bool = False) -> "Table":
         """
 
         Args:
             conn (Connection):
-            table (str):
+            table (str): The table's name, path or id
             metadata (sqlalchemy.MetaData, optional):
-            create_on_missing (bool, optional):
+            create_on_missing (bool, optional): False raises for a table the project does not have
             columns (list, optional):
             overwrite (bool, optional):
 
         Returns:
 
+        Raises:
+            LookupError: The table is missing and `create_on_missing` is False
         """
         _rpc = conn.rpc
         _project_id = conn.project_id
@@ -878,7 +884,12 @@ class Table(sqlalchemy.Table):
 
         _table_id, _, _ = _get_table_id(_rpc, _project_id, table, raise_if_not_found=False)
 
-        if create_on_missing and _table_id is None:
+        is_unchecked_id = not create_on_missing and table.startswith(TABLE_PREFIX)
+
+        if _table_id is None:
+            if not create_on_missing:
+                raise LookupError(_MISSING_TABLE.format(table))
+
             # Since this is a new table.  Set overwrite to true to create physical table
             overwrite = True
 
@@ -907,6 +918,9 @@ class Table(sqlalchemy.Table):
             )['id']
 
         if columns:
+            if is_unchecked_id:
+                _refuse_unknown_id(_rpc, _project_id, table)
+                is_unchecked_id = False
             # Only try to create a physical table if columns have been defined
             _rpc.analyze.table.touch(project_id=_project_id, table_id=_table_id, meta=columns, overwrite=overwrite)
 
@@ -914,6 +928,8 @@ class Table(sqlalchemy.Table):
             project_id=_project_id, table_id=_table_id,
         )
         if not columns:
+            if is_unchecked_id:
+                _refuse_unknown_id(_rpc, _project_id, table)
             columns = []  # If the table doesn't actually exist, we assume it's got no columns
 
         if isinstance(conn, Connection):
@@ -1001,6 +1017,15 @@ class Table(sqlalchemy.Table):
         if isinstance(datasource, pd.DataFrame):
             return self._conn.bulk_insert_dataframe(self, datasource, append=append)
         return self._conn.save_data(datasource, self)
+
+
+def _refuse_unknown_id(rpc: Connect | PlaidXLConnect, project_id: str, table_id: str) -> None:
+    """Raises LookupError unless the project has a record of `table_id`.
+
+    The columns cannot tell: a new table, or a view the warehouse no longer holds, has none.
+    """
+    if not rpc.analyze.table.table(project_id=project_id, table_id=table_id, keys=['id'])['id']:
+        raise LookupError(_MISSING_TABLE.format(table_id))
 
 
 def _get_table_id(rpc, project_id, name, raise_if_not_found=True):
