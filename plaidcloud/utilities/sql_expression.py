@@ -462,7 +462,7 @@ def _assert_safe_expression(source, safe_dict=None):
 filter_nulls = curry(valfilter, lambda v: v is not None)
 
 _QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`""")
-#: A quote left open, a backslash that some warehouses read as escaping the quote after it, or a `$$` quote.
+#: What is left of a quote that is not closed, or a `$$` or `$tag$` quote, once `_QUOTED` text is taken out.
 _UNREADABLE_QUOTING = re.compile(r"""['"`]|(?<![\w$])\$\w*\$""")
 _FROM_BEFORE_A_VALUE = re.compile(
     r'\b((?:extract|trim|substring|overlay)\s*\([^()]*[^()\s]|is\s+(?:not\s+)?distinct)\s+from\b', re.IGNORECASE)
@@ -472,11 +472,11 @@ _STATEMENT_WORDS = re.compile(
 _CUSTOM_OPERATOR = re.compile(r'[!%&*+:?\-/<=>@^|~]{1,4}|[A-Za-z]+(?: [A-Za-z]+){0,3}')
 
 
-def _holds_a_statement(unquoted: str) -> bool:
-    """Whether SQL with its quoted text taken out has a word of a statement, a separator or a comment. A FROM that comes
+def _holds_a_statement(sql: str) -> bool:
+    """Whether SQL, its quoted text already taken out, has a word of a statement, a separator or a comment. A FROM that comes
     before a value, as in `EXTRACT(YEAR FROM x)`, is not one; what follows it still counts."""
-    return any(mark in unquoted for mark in (';', '--', '/*', '#')) or (
-        _STATEMENT_WORDS.search(_FROM_BEFORE_A_VALUE.sub(r'\1 ', unquoted)) is not None)
+    return any(mark in sql for mark in (';', '--', '/*', '#')) or (
+        _STATEMENT_WORDS.search(_FROM_BEFORE_A_VALUE.sub(r'\1 ', sql)) is not None)
 
 
 def _raw_sql_reason(result: object) -> str | None:
@@ -491,7 +491,7 @@ def _raw_sql_reason(result: object) -> str | None:
             unquoted = _QUOTED.sub(' ? ', text)
             if _UNREADABLE_QUOTING.search(unquoted) or re.search(r"""\\['"`]""", text):
                 return (f'literal_column({text!r}) has quotes that cannot be checked. Close each one, write a quote '
-                        'inside quoted text as two, and do not put a backslash before a quote or use $$.')
+                        'inside quoted text as two, and do not put a backslash before a quote or use $$ or $tag$.')
             if _holds_a_statement(unquoted):
                 return f'literal_column({text!r}) may not contain a statement or subquery.'
         opstring = getattr(getattr(node, 'operator', None), 'opstring', None)
