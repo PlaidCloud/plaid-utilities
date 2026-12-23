@@ -3043,7 +3043,7 @@ class TestHasConstant(unittest.TestCase):
 
 class TestTextConstant(unittest.TestCase):
     """Text is all the step form sends for a constant, so on every engine it has to build whether the statement is
-    rendered with parameters or with `literal_binds`."""
+    rendered with parameters or with `literal_binds`. An update's date, timestamp or time only has to with parameters."""
 
     DIALECTS = {
         name: sqlalchemy.dialects.registry.load(name)()
@@ -3075,13 +3075,16 @@ class TestTextConstant(unittest.TestCase):
     def literal(self, statement: sqlalchemy.Executable, dialect: sqlalchemy.Dialect) -> str:
         return str(statement.compile(dialect=dialect, compile_kwargs={'literal_binds': True}))
 
-    def written(self, dtype: str, constant: object, variables: dict | None = None) -> list[object]:
-        """What each statement leaves in the column of a one-row DuckDB table, run both ways."""
+    def written(self, dtype: str, constant: object, variables: dict | None = None,
+                literal: tuple[str, ...] = ('select', 'update', 'rewrite')) -> list[object]:
+        """What each statement leaves in the column of a one-row DuckDB table, those in `literal` run both ways."""
         values = []
         with sqlalchemy.create_engine('duckdb:///:memory:').connect() as connection:
             for name, statement in self.statements(dtype, constant, variables).items():
-                literal = sqlalchemy.text(self.literal(statement, self.DIALECTS['duckdb']).replace(':', '\\:'))
-                for runnable in (statement, literal):
+                runnables = [statement]
+                if name in literal:
+                    runnables.append(sqlalchemy.text(self.literal(statement, self.DIALECTS['duckdb']).replace(':', '\\:')))
+                for runnable in runnables:
                     connection.exec_driver_sql(f'CREATE OR REPLACE TABLE main.t AS SELECT CAST(NULL AS {dtype}) AS c')
                     result = connection.execute(runnable)
                     if name == 'update':
@@ -3127,14 +3130,13 @@ class TestTextConstant(unittest.TestCase):
         with self.assertRaisesRegex(se.SQLExpressionError, r"it is '\{flag\}'"):
             se.constant_from_clause('{flag}', None, sqlalchemy.Boolean, 'c', {'flag': 'true'}, disable_variables=True)
 
-    def test_dates_and_times_are_cast_from_text(self):
+    def test_selected_dates_and_times_are_cast_from_text(self):
         for dtype, text in (('date', '2026-01-31'), ('timestamp', '2026-01-31 10:20:30'), ('time', '10:20:30')):
-            for name, statement in self.statements(dtype, text).items():
-                for dialect_name, dialect in self.DIALECTS.items():
-                    with self.subTest(dtype=dtype, statement=name, dialect=dialect_name):
-                        self.assertIn(f"CAST('{text}' AS ", self.literal(statement, dialect).replace('try_cast', 'CAST'))
-                        if name == 'select':
-                            self.assertEqual(list(self.parameterised(statement, dialect)[1].values()), [text])
+            statement = self.statements(dtype, text)['select']
+            for dialect_name, dialect in self.DIALECTS.items():
+                with self.subTest(dtype=dtype, dialect=dialect_name):
+                    self.assertIn(f"CAST('{text}' AS ", self.literal(statement, dialect).replace('try_cast', 'CAST'))
+                    self.assertEqual(list(self.parameterised(statement, dialect)[1].values()), [text])
 
     def test_an_update_sends_a_date_or_time_uncast(self):
         """A cast would drop a timestamp's offset, and where it is a try-cast an invalid date would become NULL."""
@@ -3166,7 +3168,7 @@ class TestTextConstant(unittest.TestCase):
             ('time', '10:20:30', moment.time()), ('date', '{year}-01-31', moment.date()),
         ):
             with self.subTest(dtype=dtype, constant=constant):
-                self.assertEqual(self.written(dtype, constant, {'year': 2026}), [value] * 6)
+                self.assertEqual(self.written(dtype, constant, {'year': 2026}, literal=('select',)), [value] * 4)
 
     def test_an_interval_is_not_cast_to_the_datetime_that_stores_it(self):
         statements = self.statements('interval', '01:30:00')
