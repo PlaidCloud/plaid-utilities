@@ -609,8 +609,18 @@ class TestRawSqlSplice(unittest.TestCase):
             "get_column(table, 'a') == sqlalchemy.literal_column('(SELECT 1)')",
             "and_(get_column(table, 'a') == 1, get_column(table, 'b').op('OR')(1))",
         ):
-            with self.subTest(rule=rule), self.assertRaises(se.SQLExpressionError):
-                se.eval_rule(rule, {}, [_table()])
+            with self.subTest(rule=rule):
+                with self.assertRaises(se.SQLExpressionError) as raised:
+                    se.eval_rule(rule, {}, [_table()])
+                self.assertIn(rule, str(raised.exception))
+
+    def test_quoted_text_separates_the_words_around_it(self):
+        for body in ("(SELECT''a)", "EXTRACT(select 'k' FROM a)", "ext''ract(YEAR FROM a)"):
+            expression = 'sqlalchemy.literal_column({!r})'.format(body)
+            for evaluate in (se.eval_expression, se.eval_rule):
+                with self.subTest(body=body, evaluate=evaluate.__name__), self.assertRaises(se.SQLExpressionError):
+                    evaluate(expression, {}, [_table()])
+        self.assertEqual("'from' || a", str(self._eval('sqlalchemy.literal_column("\'from\' || a")')))
 
     def test_the_from_inside_extract_is_not_a_table(self):
         for body in ('EXTRACT(YEAR FROM a)', 'extract( month from a ) * 12', 'EXTRACT(YEAR FROM a) - EXTRACT(YEAR FROM b)'):
