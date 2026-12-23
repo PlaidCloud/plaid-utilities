@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 # coding=utf-8
 
+import os
+import tempfile
 import unittest
 from io import StringIO
 from types import MappingProxyType
@@ -687,6 +689,27 @@ class TestDownload(unittest.TestCase):
                 configuration={'project_id': 'proj-id-123'}, conn=conn, retries=2,
             )
         rpc.analyze.query.download_csv.assert_not_called()
+
+    def test_clean_keeps_the_text_of_a_query(self):
+        conn = make_connection()
+        tbl = sqlalchemy.Table(
+            'tab', sqlalchemy.MetaData(), sqlalchemy.Column('city', sqlalchemy.Text), sqlalchemy.Column('n', sqlalchemy.Integer)
+        )
+        table_obj = mock.MagicMock()
+        table_obj.cols.return_value = [{'id': 'city'}, {'id': 'n'}]
+        for query in ('SELECT city, n FROM tab', sqlalchemy.select(tbl.c.city, tbl.c.n)):
+            with self.subTest(query=type(query).__name__), tempfile.TemporaryDirectory() as folder:
+                csv_path = os.path.join(folder, 'download.csv')
+                with open(csv_path, 'w', encoding='utf-8') as csv_file:
+                    csv_file.write('city,n\nEast,1\nZürich,2\n')
+                conn.rpc.analyze.query.download_csv.return_value = csv_path
+                [download] = frame_manager.download(
+                    [{'table_name': 'tab', 'query': query, 'table_object': table_obj}],
+                    configuration={'project_id': 'proj-id-123'}, conn=conn, clean=True,
+                )
+                self.assertEqual(
+                    download['df'].to_dict('records'), [{'city': 'East', 'n': 1}, {'city': 'Zürich', 'n': 2}]
+                )
 
 
 if __name__ == '__main__':

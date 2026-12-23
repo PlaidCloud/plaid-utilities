@@ -3,17 +3,17 @@
 
 """Data manipulation and cost allocation helpers."""
 
-import os
-import re
-import math
-import platform
-import locale
 import functools
+import locale
+import math
+import os
+import platform
+import re
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import is_numeric_dtype
 import texttable
+from pandas.api.types import is_numeric_dtype, is_object_dtype
 
 # Note: one function imports from IPython
 
@@ -79,23 +79,24 @@ def suppress_non_unicode(dirty_string):
     return '' .join([i if ord(i) < 128 else ' ' for i in dirty_string])
 
 
-def clean_frame(df):
-    """
-    for each column in the frame with dtype==object,
-    return the list of decoded cell in the Series instead
-    This presumes any type of object is intended to be a string.  Be careful.
-    This feels inefficient as hell, but it freaking works.
+def clean_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Decodes the UTF-8 `bytes` cells of `df` to text, in place, and returns `df`.
+
+    Every other cell stays as it is, bytes that are not UTF-8 among them. Columns are set by
+    position because names can repeat, and as `object` because pandas would otherwise infer a
+    type and turn a None beside numbers into NaN.
     """
 
-    def clean_ascii(cell):
+    def decode_utf8(cell: object) -> object:
         try:
-            return ''.join([c.decode('unicode_escape').encode('ascii', 'ignore') for c in cell]).replace('\n"', '"')
-        except Exception:
-            return ' '
+            return cell.decode('utf-8') if isinstance(cell, bytes) else cell
+        except UnicodeDecodeError:
+            return cell
 
-    for col in df:
-        if str(df[col].dtype) == 'object':
-            df[col] = list(map(clean_ascii, df[col]))
+    for position, dtype in enumerate(df.dtypes):
+        if is_object_dtype(dtype):
+            cells = [decode_utf8(cell) for cell in df.iloc[:, position]]
+            df.isetitem(position, pd.Series(cells, index=df.index, dtype=object))
 
     return df
 
