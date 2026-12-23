@@ -25,7 +25,6 @@ from plaidcloud.utilities.query import (
     UDFParams,
     _get_table_id,
 )
-from plaidcloud.utilities.tests.pandas_3 import fails_on_pandas_3
 
 __author__ = "Pat Buxton"
 __copyright__ = "Copyright 2026, Tartan Solutions, Inc"
@@ -646,6 +645,7 @@ class TestGetDfFromCsv(unittest.TestCase):
             os.remove(path)
         self.assertEqual(list(df.columns), ['a', 'b'])
         self.assertEqual(df.iloc[0]['b'], 'hello')
+        self.assertEqual(df['b'].dtype, object)
 
     def test_typed_read_with_columns(self):
         path = self._write('i,b,s,dt\n3,t,hello,2024-01-01\n4,t,,2024-02-02\n')
@@ -667,6 +667,14 @@ class TestGetDfFromCsv(unittest.TestCase):
         self.assertEqual(df.iloc[1]['s'], '')
         # Date column is parsed into Timestamps.
         self.assertEqual(df.iloc[0]['dt'], pd.Timestamp('2024-01-01'))
+
+    def test_missing_text_is_blank_in_a_column_the_query_did_not_declare(self):
+        path = self._write('i,s\n3,hello\n4,NULL\n')
+        try:
+            df = self.conn._get_df_from_csv(path, columns=[sqlalchemy.Column('i', sqlalchemy.Integer)])
+        finally:
+            os.remove(path)
+        self.assertEqual(list(df['s']), ['hello', ''])
 
     def test_falsey_string_converts_to_false(self):
         """A CSV value like 'F'/'false'/'no' for a Boolean column should
@@ -829,7 +837,6 @@ class TestExecute(unittest.TestCase):
         self.assertIsInstance(df, pd.DataFrame)
         self.assertEqual(list(df['a']), [1, 2])
 
-    @fails_on_pandas_3('a missing text value is returned as nan, not None', AssertionError)
     def test_execute_return_df_keeps_text_as_the_query_returned_it(self):
         rows = [
             {'city': 'East', 'note': None, 'n': 1},

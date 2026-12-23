@@ -7,7 +7,6 @@ import uuid
 from typing import Any, NamedTuple, overload
 from urllib.parse import urlparse, urlunparse
 
-import numpy as np
 import pandas as pd
 import requests
 import sqlalchemy
@@ -358,7 +357,7 @@ class Connection:
                 # import traceback
                 logger.warning('Failed to delete temporary file {}, {}.'.format(file_path, str(e)))
 
-    def _get_df_from_csv(self, file_path: str, columns=None, encoding='utf-8'):
+    def _get_df_from_csv(self, file_path: str, columns: Any = None, encoding: str = 'utf-8') -> pd.DataFrame:
         # TODO: Determine if converters are needed for various column types.
         # Examples:
         #   default null dates to a valid date (1900-01-01) for better parsing
@@ -416,9 +415,9 @@ class Connection:
             )
             nan_overrides = {}
 
-            # Create a list of string (object) columns and NaN override for each ('').
+            # Create a list of string columns and NaN override for each ('').
             for col in df.columns:
-                if df[col].dtype == np.dtype('object'):
+                if dh.is_text_dtype(df[col].dtype):
                     nan_overrides[col] = ''
 
             df = df.fillna(value=nan_overrides)  # pylint: disable=no-member
@@ -427,9 +426,10 @@ class Connection:
             # No column information is available.  Blind dataframe creation with implicit guessing.
             df = pd.read_csv(file_path, encoding=encoding, keep_default_na=False)
 
-        return df
+        return dh.text_as_object(df)
 
-    def execute(self, query, params=None, return_df=False):
+    def execute(self, query: str | selectable.Select | sqlalchemy.Executable, params: dict | None = None,
+                return_df: bool = False) -> Any:
 
         if isinstance(query, str):
             query_string = query
@@ -442,8 +442,7 @@ class Connection:
 
         if return_df:
             if isinstance(result, list):
-                df = pd.DataFrame(result)
-                return dh.clean_frame(df)
+                return dh.clean_frame(dh.text_as_object(pd.DataFrame(result)))
             else:
                 return None
         else:

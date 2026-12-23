@@ -3,6 +3,7 @@
 # vim: set filetype=python:
 
 import ast
+import contextlib
 import csv
 import datetime
 import math
@@ -57,7 +58,7 @@ class ContainerLogger(object):
 logger = ContainerLogger()
 
 
-def sql_from_dtype(dtype):
+def sql_from_dtype(dtype: Any) -> str:
     """Returns a sql datatype given a pandas datatype
 
     Args:
@@ -95,6 +96,7 @@ def sql_from_dtype(dtype):
         's128': 'text',
         's256': 'text',
         'object': 'text',
+        'str': 'text',
         's512': 'text',
         's1024': 'text',
         'text': 'text',
@@ -115,11 +117,15 @@ def sql_from_dtype(dtype):
         'bigserial': 'bigserial',
         'datetime64[s]': 'timestamp',  # This may have to cover all datettimes
         'datetime64[d]': 'timestamp',
+        'datetime64[ms]': 'timestamp',
+        'datetime64[us]': 'timestamp',
         'datetime64[ns]': 'timestamp',
         'timestamp': 'timestamp',
         'timestamp without time zone': 'timestamp',
         'timedelta64[s]': 'interval',  # This may have to cover all timedeltas
         'timedelta64[d]': 'interval',
+        'timedelta64[ms]': 'interval',
+        'timedelta64[us]': 'interval',
         'timedelta64[ns]': 'interval',
         'interval': 'interval',
         'date': 'date',
@@ -722,7 +728,7 @@ def load_typed_psv(infile, sep='|', **kwargs):
             #Otherwise leave it open, since this function didn't open it.
 
 
-def table_result_to_df(result):
+def table_result_to_df(result: dict[str, Any]) -> pd.DataFrame:
     """Converts a SQL result to a pandas dataframe
 
     Args:
@@ -740,7 +746,7 @@ def table_result_to_df(result):
         for m in meta
     }
 
-    df = pd.DataFrame.from_records(data, columns=columns)
+    df = dh.text_as_object(pd.DataFrame.from_records(data, columns=columns))
 
     try:
         typed_df = df.astype(dtype=dtypes)
@@ -1313,6 +1319,8 @@ def apply_rule(df: pd.DataFrame, rules: Iterable[dict], target_columns: list[str
     for column in target_columns:
         df[column] = ''
 
+    dh.hold_text_as_object(df)
+
     def exclude_matched(include, match):
         """
         Exclude if matched, or if previously excluded
@@ -1384,6 +1392,21 @@ def apply_rule(df: pd.DataFrame, rules: Iterable[dict], target_columns: list[str
     return df_final
 
 
+def _set_cells(df: pd.DataFrame, rows: list, column: str, value: Any) -> None:
+    """Sets `column` of `rows`, first changing its dtype if it cannot hold `value`.
+
+    pandas 2 makes that change itself. pandas 3 refuses to here, but still makes it in `mask`, so that names the dtype. Both
+    refuse for a categorical or nullable column, and for `string`, which `mask` would change.
+    """
+    try:
+        df.loc[rows, column] = value
+    except TypeError:
+        if isinstance(df[column].dtype, pd.StringDtype):
+            raise
+        df[column] = df[column].astype(df[column].mask(df.index.isin(rows), value).dtype)
+        df.loc[rows, column] = value
+
+
 def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[str] | None = None, include_once: bool = True,
                 show_rules: bool = False, verbose: bool = True, unmatched_rule: str = 'UNMATCHED',
                 condition_column: str = 'condition', iteration_column: str = 'iteration', rule_id_column: str | None = None,
@@ -1418,7 +1441,7 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
             have been applied by then.
     """
     target_columns = target_columns or ['value']
-    df_rules = df_rules.reset_index(drop=True)
+    df_rules = dh.text_as_object(df_rules.reset_index(drop=True))
     if len(df_rules):
         rule_ids = df_rules[rule_id_column] if rule_id_column in df_rules else df_rules.index
         _check_rules(zip(rule_ids, df_rules[condition_column]))
@@ -1436,6 +1459,7 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
     for column in target_columns:
         if column not in df.columns:
             df[column] = ''
+    dh.hold_text_as_object(df)
 
     summary = []
     row_num = 0
@@ -1489,13 +1513,13 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
                             if rule_id_column:
                                 df.loc[list(df_subset.index), 'rule_id'] = list(map(write_rule_id, df.loc[list(df_subset.index), 'rule_id']))
                         else:
-                            df_subset.loc[list(df_subset.index), 'rule_number'] = df_subset.index
+                            _set_cells(df_subset, list(df_subset.index), 'rule_number', df_subset.index)
                             # df_subset.loc[list(df_subset.index), 'rule'] = rule[condition_column]
                             # Set this to empty string.  Waaaaaay to much data being generated.
                             df_subset.loc[list(df_subset.index), 'rule'] = ''
 
                             if rule_id_column:
-                                df_subset.loc[list(df_subset.index), 'rule_id'] = rule[rule_id_column]
+                                _set_cells(df_subset, list(df_subset.index), 'rule_id', rule[rule_id_column])
                 except Exception as e:
                     if raise_exceptions and isinstance(e, (RecursionError, SyntaxError)):
                         raise _unreadable_rule(rule.get(rule_id_column, index), rule[condition_column], e) from e
@@ -1515,9 +1539,9 @@ def apply_rules(df: pd.DataFrame, df_rules: pd.DataFrame, target_columns: list[s
             for column in target_columns:
                 if rule[column] not in ['nan', '', 'None', None]:
                     if include_once is True:
-                        df.loc[list(df_subset.index), column] = rule[column]
+                        _set_cells(df, list(df_subset.index), column, rule[column])
                     else:
-                        df_subset.loc[list(df_subset.index), column] = rule[column]
+                        _set_cells(df_subset, list(df_subset.index), column, rule[column])
             # The way we're doing this allows multiple matches if include_once is False.
             # Future: MAY be a reason to allow first-in wins or last-in wins, or ALL win.
             # MIKE look here.
@@ -1742,7 +1766,7 @@ def sort(df, sort_columns, sort_directions=True):
     return df.sort_values(sort_columns, ascending=sort_directions)
 
 
-def replace_column(df, column, replace_dict):
+def replace_column(df: pd.DataFrame, column: str, replace_dict: dict) -> pd.DataFrame:
     """cdystonia2.treat.replace({'a':{'Placebo': 0, '5000U': 1, '10000U': 2}})
 
     Args:
@@ -1754,11 +1778,14 @@ def replace_column(df, column, replace_dict):
         `pandas.dataframe`: `df` with the values replaced
     """
 
-    return df.replace({column: replace_dict})
+    return replace(df, {column: replace_dict})
 
 
-def replace(df, replace_dict):
+def replace(df: pd.DataFrame, replace_dict: dict) -> pd.DataFrame:
     """Replaces values in columns based on a dict
+
+    A column of text that holds only numbers, flags or times afterwards gets their dtype, unless every new value is None.
+    pandas 2 does that itself and pandas 3 does not.
 
     Args:
         df (`pandas.DataFrame`): The dataframe to replace values in
@@ -1768,8 +1795,17 @@ def replace(df, replace_dict):
                 'column_a': {'$': '', ',':''},
                 'column_b': {'bought': 1, 'sold': -1}
             }
+            or a dict of the values to replace in every column.
     """
-    return df.replace(replace_dict)
+    replaced = df.replace(replace_dict)
+    by_column = any(isinstance(new, dict) for new in replace_dict.values())
+    for position, column in enumerate(replaced.columns):
+        new_values = replace_dict.get(column, {}) if by_column else replace_dict
+        if dh.is_text_dtype(replaced.dtypes.iloc[position]) and any(new is not None for new in new_values.values()):
+            cells = replaced.iloc[:, position].infer_objects()
+            if not dh.is_text_dtype(cells.dtype):
+                replaced.isetitem(position, cells)
+    return replaced
 
 
 def reindex(df, columns):
@@ -2278,7 +2314,7 @@ def lookup(source_frame, lookup_frame, left_on, right_on=None, keep_columns=None
     return df
 
 
-def coalesce(first_col, *subsequent_cols, **kwargs):
+def coalesce(first_col: pd.Series, *subsequent_cols: pd.Series, **kwargs: Iterable) -> pd.Series:
 
     """Return the first non-null value for each row, from each column (Series).
     This emulates the common SQL function COALESCE efficiently in Pandas.
@@ -2297,6 +2333,9 @@ def coalesce(first_col, *subsequent_cols, **kwargs):
     must have the same type as the columns provided, lest numpy raises a
     TypeError. If no addition null values are provided (the default), the
     columns can be different types.
+
+    The result is of floats until a column brings anything that is not a number,
+    and is then `object`. pandas 2 makes that change itself and pandas 3 refuses to.
 
     Args:
         first_col (Series): An index to maintain in the result
@@ -2351,7 +2390,11 @@ def coalesce(first_col, *subsequent_cols, **kwargs):
                                 .format(other_null_val, col.dtype))  # pylint: disable=no-member
 
         fill = to_fill & fill_with
-        result.loc[fill] = col.loc[fill]  # pylint: disable=no-member
+        try:
+            result.loc[fill] = col.loc[fill]  # pylint: disable=no-member
+        except TypeError:
+            result = result.astype(object)
+            result.loc[fill] = col.loc[fill]
 
         # Set the old index back in place as to not modify any args.
         col.index = old_col_index
@@ -2359,7 +2402,7 @@ def coalesce(first_col, *subsequent_cols, **kwargs):
     return result
 
 
-def summarize(df, group_by_columns, summarize_columns):
+def summarize(df: pd.DataFrame, group_by_columns: str | list[str], summarize_columns: str | list[str]) -> pd.DataFrame:
     """Group and aggregate DataFrame based on parameters and data types.
 
     This is a wrapper function to df.groupby which supports a small subset
@@ -2367,6 +2410,13 @@ def summarize(df, group_by_columns, summarize_columns):
     can be used to group by columns and aggregated in two different modes based
     on the data types of the aggregation columns: numeric columns are only
     summed, and object columns are only aggregated by count of unique items.
+    Times and durations are totalled in nanoseconds, whatever unit they are held
+    in, unless one is too far off for nanoseconds.
+
+    A group is named by its value as text, and a missing value by its null (`nan`,
+    `NaT`), except a missing categorical time, whose rows are dropped. Categories
+    are named before they are looked up, as pandas 3 would name 1 as `1.0` when a
+    cell is missing.
 
     Args:
         df (`pandas.DataFrame`): The DataFrame to summarize
@@ -2394,24 +2444,30 @@ def summarize(df, group_by_columns, summarize_columns):
     # includes both the groupby columns and the aggregation columns.
     agg_map = {}
     for col, col_dtype in df.dtypes.items():
-        if col_dtype == np.dtype(object):
+        if dh.is_text_dtype(col_dtype):
             df[col] = df[col].fillna('')
             if col in summarize_columns:
                 agg_map[col] = pd.Series.nunique
-        else:
-            if col in group_by_columns:
-                # All columns used in the groupby must be converted to string
-                # because of how this function is intended to be used.
-                df[col] = df[col].astype(str)
+        elif col in group_by_columns:
+            cells = df[col]
+            needs_null_name = cells.isna()
+            if isinstance(col_dtype, pd.CategoricalDtype):
+                categories = pd.Series(cells.cat.categories)
+                names = cells.cat.codes.map(dict(enumerate(categories.astype(str)))).astype(object)
+                needs_null_name &= categories.dtype.kind not in 'mM'
             else:
-                df[col] = df[col].fillna(0)
-                try:
-                    # Prefer int if it's possible to convert to it.
-                    df[col] = df[col].astype(int)
-                except ValueError:
-                    # It can't be converted to int. Let it be.
-                    pass
-                agg_map[col] = np.sum
+                names = cells.astype(str).astype(object)
+            names[needs_null_name] = [str(cell) for cell in cells[needs_null_name]]
+            df[col] = names
+        else:
+            if col_dtype.kind in 'mM':
+                with contextlib.suppress(pd.errors.OutOfBoundsDatetime, pd.errors.OutOfBoundsTimedelta):
+                    df[col] = df[col].dt.as_unit('ns')
+            df[col] = df[col].fillna(0)
+            # Prefer int if it's possible to convert to it.
+            with contextlib.suppress(ValueError):
+                df[col] = df[col].astype(int)
+            agg_map[col] = 'sum'
 
     return df.groupby(group_by_columns).agg(agg_map).reset_index()
 
@@ -2508,15 +2564,15 @@ def get_formatted_number(val):
 
 
 def allocate(
-    logging,                     # pass in the logger we want to hit.
-    df_input,                     # input data frame
-    df_driver,                     # driver data frame
-    input_data,                 # Specify col(s) to allocate.
-    input_keys,                 # Specify input join columns.
-    driver_data,                 # Specify col with driver data.
-    driver_numerator_keys,        # Specify numerator join col(s).
-    driver_denominator_keys,    # Specify denominator join col(s).
-    ):
+    logging: Any,
+    df_input: pd.DataFrame,
+    df_driver: pd.DataFrame,
+    input_data: str | list[str],
+    input_keys: str | list[str],
+    driver_data: str,
+    driver_numerator_keys: list[str],
+    driver_denominator_keys: list[str],
+) -> pd.DataFrame:
     """Allocates a given set of input data based on a driver contained in a set of driver data, subject to
     limiting conditions. Expressed as hierarchy filters.
 
@@ -2527,14 +2583,16 @@ def allocate(
         input_data (str or list): column(s) of input data that should be allocated
         input_keys (str or list): column(s) in input data to be joined with driver data
         driver_data (str): column containing driver values
-        driver_numerator_keys (str or list): Driver data numerator join columns
-        driver_denominator_keys (str or list): Driver data denominator join columns
+        driver_numerator_keys (list): Driver data numerator join columns
+        driver_denominator_keys (list): Driver data denominator join columns
 
     """
     # Remove any unused columns from the driver data
     df_driver.drop(columns=[
         col for col in df_driver.columns if col not in driver_numerator_keys + driver_denominator_keys + [driver_data]
     ], inplace=True)
+    dh.hold_text_as_object(df_driver)
+    dh.hold_text_as_object(df_input)
 
     #20180422 Make this more user-friendly.  #allocable needs to be added in if it's not already there.  It's *not* required in order to call the function.
     if 'allocable' not in df_input.columns:

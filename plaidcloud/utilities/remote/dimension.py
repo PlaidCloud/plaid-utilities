@@ -10,6 +10,8 @@ import uuid
 import pandas as pd
 import numpy as np
 
+from plaidcloud.utilities.data_helpers import text_as_object
+
 __author__ = 'Dave Parsons'
 __copyright__ = 'Copyright 2010-2022, Tartan Solutions, Inc'
 __credits__ = ['Dave Parsons']
@@ -1850,8 +1852,9 @@ class Dimension:
     # ==== LOAD METHODS ================================================================================
     # --------------------------------------------------------------------------------------------------
     # noinspection PyUnusedLocal
-    def load_hierarchy_from_dataframe(self, df, parents, children, consolidations=None, consol_default='+',
-                                      hierarchy=MAIN, clear=False):
+    def load_hierarchy_from_dataframe(self, df: pd.DataFrame, parents: str, children: str,
+                                      consolidations: str | None = None, consol_default: str = '+',
+                                      hierarchy: str = MAIN, clear: bool = False) -> pd.DataFrame:
         """load_hierarchy_from_dataframe(self, df, parents, children, consolidations, consol_default, hierarchy, clear)
         Bulk loads a hierarchy from a Dataframe
         Args:
@@ -1895,8 +1898,7 @@ class Dimension:
         df.drop_duplicates(inplace=True)
 
         # Tidy up data by converting to empty strings
-        df = df.replace(r'^\s*$', '', regex=True).replace('None', '')
-        df.fillna('', inplace=True)
+        df = df.replace(r'^\s*$', '', regex=True).replace('None', '').infer_objects().fillna('')
 
         # Do we have a hierarchy column?
         if hierarchy in df.columns:
@@ -1990,7 +1992,7 @@ class Dimension:
         return df_results
 
     # noinspection PyUnusedLocal
-    def load_aliases_from_dataframe(self, df, nodes, names, values):
+    def load_aliases_from_dataframe(self, df: pd.DataFrame, nodes: str, names: str, values: str) -> None:
         """Bulk loads aliases from a Dataframe
 
         Args:
@@ -2020,7 +2022,7 @@ class Dimension:
             raise Exception(f'Values column {values} does not exist')
 
         # Remove any duplicate rows, coping with lists
-        df = df.loc[df.astype(str).drop_duplicates().index]
+        df = self._first_of_each_row(df)
 
         if USE_DATAFRAME_LOADING:
             json_df = self._encode_dataframe(df)
@@ -2046,7 +2048,7 @@ class Dimension:
         )
 
     # noinspection PyUnusedLocal
-    def load_properties_from_dataframe(self, df, nodes, names, values):
+    def load_properties_from_dataframe(self, df: pd.DataFrame, nodes: str, names: str, values: str) -> None:
         """Bulk loads properties from a Dataframe
 
         Args:
@@ -2076,7 +2078,7 @@ class Dimension:
             raise Exception(f'Values column {values} does not exist')
 
         # Remove any duplicate rows, coping with lists
-        df = df.loc[df.astype(str).drop_duplicates().index]
+        df = self._first_of_each_row(df)
 
         if USE_DATAFRAME_LOADING:
             json_df = self._encode_dataframe(df)
@@ -2102,7 +2104,7 @@ class Dimension:
         )
 
     # noinspection PyUnusedLocal
-    def load_values_from_dataframe(self, df, nodes, names, values):
+    def load_values_from_dataframe(self, df: pd.DataFrame, nodes: str, names: str, values: str) -> None:
         """Bulk loads values from a Dataframe
 
         Args:
@@ -2132,7 +2134,7 @@ class Dimension:
             raise Exception(f'Values column {values} does not exist')
 
         # Remove any duplicate rows, coping with lists
-        df = df.loc[df.astype(str).drop_duplicates().index]
+        df = self._first_of_each_row(df)
 
         if USE_DATAFRAME_LOADING:
             json_df = self._encode_dataframe(df)
@@ -2411,12 +2413,18 @@ class Dimension:
     # ==== DATAFRAME RPC METHODS  ======================================================================
     # --------------------------------------------------------------------------------------------------
     @staticmethod
+    def _first_of_each_row(df: pd.DataFrame) -> pd.DataFrame:
+        """The first copy of each row of `df`, compared as text because a cell can be a list, and a missing cell as the name of its null."""
+        return df.loc[text_as_object(df).map(str).drop_duplicates().index]
+
+    @staticmethod
     def _decode_dataframe(json_df) -> pd.DataFrame:
         return pd.read_json(io.StringIO(json_df), orient='table', precise_float=True)
 
     @staticmethod
-    def _encode_dataframe(df: pd.DataFrame):
-        return df.to_json(orient='table', index=False)
+    def _encode_dataframe(df: pd.DataFrame) -> str:
+        """`df` as table JSON, naming no pandas 3 dtype: pandas 2 reads a missing value of a `str` column as the text 'None'."""
+        return text_as_object(df).to_json(orient='table', index=False)
 
     # --------------------------------------------------------------------------------------------------
     # ==== RECURSIVE METHODS ===========================================================================

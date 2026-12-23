@@ -7,11 +7,13 @@ token handling happens here.
 """
 import logging
 import os
-from collections.abc import Set
+from collections.abc import Iterable, Set
 from typing import TYPE_CHECKING
 
 import pandas as pd
 import sqlalchemy
+
+from plaidcloud.utilities.data_helpers import text_as_object
 
 if TYPE_CHECKING:
     from plaidcloud.utilities.query import Connection
@@ -70,7 +72,7 @@ class Table:
             stmt = stmt.where(condition)
         return stmt
 
-    def page(self, n=1, size=200, sort=(), key=None):
+    def page(self, n: int = 1, size: int = 200, sort: str | Iterable[str] = (), key: str | list[str] | None = None) -> pd.DataFrame:
         """Page `n` (1-based) of `size` rows as a DataFrame.
 
         `sort` is column names, ``-name`` for descending. Offset paging is only stable under a total
@@ -88,14 +90,14 @@ class Table:
         key = [key] if isinstance(key, str) else (key or [c.name for c in self._table.c])
         order += [self._col(name) for name in key if name not in seen]
         stmt = self._select(self._table).order_by(*order).limit(size).offset((n - 1) * size)
-        return pd.DataFrame(self._conn.execute(stmt))
+        return text_as_object(pd.DataFrame(self._conn.execute(stmt)))
 
     def count(self):
         """Rows matching the filters."""
         rows = self._conn.execute(self._select(sqlalchemy.func.count().label('n')).select_from(self._table))
         return int(rows[0]['n'])
 
-    def aggregate(self, by=(), limit=1000, **aggs):
+    def aggregate(self, by: Iterable[str] = (), limit: int = 1000, **aggs: tuple[str, str]) -> pd.DataFrame:
         """``aggregate(by=['region'], total=('amount', 'sum'))`` -> one row per group, ordered by `by`.
         With no `by` it is a single totals row over the filtered set."""
         if not aggs:
@@ -106,4 +108,4 @@ class Table:
         groups = [self._col(name) for name in by]
         measures = [_AGGREGATES[fn](self._col(col)).label(label) for label, (col, fn) in aggs.items()]
         stmt = self._select(*groups, *measures).group_by(*groups).order_by(*groups).limit(limit)
-        return pd.DataFrame(self._conn.execute(stmt))
+        return text_as_object(pd.DataFrame(self._conn.execute(stmt)))

@@ -1,7 +1,7 @@
 chardet
 numpy
-pandas<3.0.0
-plaidcloud-rpc>=1.33.0  # 1.33.0 swapped its orjson for meteorjson; older ones pull the vulnerable orjson back in
+pandas>=2.3,<4  # CI runs the tests on 2.3 and on 3
+plaidcloud-rpc>=1.33.3  # 1.33.3 takes the `str` pandas 3 calls text; before 1.33.0 it pulls the vulnerable orjson back in
 PyYAML
 requests
 meteorjson[orjson]>=3.13.0  # orjson with PYSEC-2026-4403..4406 fixed; the extra makes `import orjson` load it
