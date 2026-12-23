@@ -8,9 +8,13 @@ token handling happens here.
 import logging
 import os
 from collections.abc import Set
+from typing import TYPE_CHECKING
 
 import pandas as pd
 import sqlalchemy
+
+if TYPE_CHECKING:
+    from plaidcloud.utilities.query import Connection
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +23,7 @@ _AGGREGATES = {'sum': sqlalchemy.func.sum, 'count': sqlalchemy.func.count, 'avg'
                'min': sqlalchemy.func.min, 'max': sqlalchemy.func.max}
 
 
-def table(name, project=None, conn=None):
+def table(name: str, project: str | None = None, conn: 'Connection | None' = None) -> 'Table':
     """A query handle on table `name`. `project` (id, name or path) overrides ``PLAID_PANEL_PROJECT_ID``.
 
     Raises LookupError for a missing table; a read never creates one."""
@@ -32,9 +36,6 @@ def table(name, project=None, conn=None):
                 'Pass table(name, project=...) to name one.', PROJECT_ENV,
             )
         conn = PlaidConnection(project_id=project) if project else PlaidConnection()
-    from plaidcloud.utilities.query import _get_table_id
-    if _get_table_id(conn.rpc, conn.project_id, name, raise_if_not_found=False)[0] is None:
-        raise LookupError(f'Table {name!r} does not exist in the project')
     return Table(conn, conn.get_table(name, create_on_missing=False))
 
 

@@ -1148,6 +1148,67 @@ class TestTable(unittest.TestCase):
         self.assertEqual(tbl.head(outer_conn, rows=None), 'Y')
 
 
+class TestTableWithoutCreating(unittest.TestCase):
+    """`create_on_missing=False`. The stand-in answers as the server does for an unknown id: no columns, and a
+    record whose id is None."""
+
+    COLUMNS = [{'id': 'col1', 'dtype': 'numeric'}]
+    TABLE_ID = TABLE_PREFIX + 'abc'
+
+    def setUp(self):
+        rpc = make_mock_rpc()
+        self.api = rpc.analyze.table
+        self.api.table_meta.return_value = None
+        self.api.table.return_value = {'id': None}
+        self.conn = make_connection(rpc=rpc)
+
+    def requests(self):
+        return [call[0] for call in self.api.method_calls]
+
+    def test_missing_name_raises_after_one_search(self):
+        with self.assertRaisesRegex(LookupError, "'dir/no_such_table' does not exist in the project"):
+            self.conn.get_table('dir/no_such_table', create_on_missing=False)
+        self.assertEqual(self.requests(), ['search_by_name'])
+
+    def test_missing_name_with_columns_writes_nothing(self):
+        with self.assertRaises(LookupError):
+            Table(self.conn, 'no_such_table', create_on_missing=False, columns=self.COLUMNS)
+        self.assertEqual(self.requests(), ['search_by_name'])
+
+    def test_unknown_id_raises(self):
+        with self.assertRaisesRegex(LookupError, f"'{self.TABLE_ID}' does not exist in the project"):
+            self.conn.get_table(self.TABLE_ID, create_on_missing=False)
+        self.assertEqual(self.requests(), ['table_meta', 'table'])
+
+    def test_unknown_id_with_columns_writes_nothing(self):
+        with self.assertRaises(LookupError):
+            Table(self.conn, self.TABLE_ID, create_on_missing=False, columns=self.COLUMNS)
+        self.assertEqual(self.requests(), ['table'])
+
+    def test_id_with_columns_costs_no_extra_request(self):
+        self.api.table_meta.return_value = self.COLUMNS
+        tbl = self.conn.get_table(self.TABLE_ID, create_on_missing=False)
+        self.assertEqual(tbl.columns.keys(), ['col1'])
+        self.assertEqual(self.requests(), ['table_meta'])
+
+    def test_id_of_a_table_or_view_without_columns_opens(self):
+        """A new table, or a view the warehouse no longer holds, has a record and no columns."""
+        self.api.table.return_value = {'id': self.TABLE_ID}
+        tbl = self.conn.get_table(self.TABLE_ID, create_on_missing=False)
+        self.assertEqual((tbl.id, tbl.columns.keys()), (self.TABLE_ID, []))
+
+    def test_name_of_a_table_without_columns_opens_without_a_second_lookup(self):
+        self.api.search_by_name.return_value = [{'id': self.TABLE_ID, 'paths': ['/']}]
+        tbl = self.conn.get_table('new_table', create_on_missing=False)
+        self.assertEqual((tbl.id, tbl.columns.keys()), (self.TABLE_ID, []))
+        self.assertEqual(self.requests(), ['search_by_name', 'table_meta'])
+
+    def test_unknown_id_opens_empty_when_creating_is_allowed(self):
+        tbl = self.conn.get_table(self.TABLE_ID)
+        self.assertEqual((tbl.id, tbl.columns.keys()), (self.TABLE_ID, []))
+        self.assertEqual(self.requests(), ['table_meta'])
+
+
 # ---------------------------------------------------------------------------
 # Connection.get_table convenience
 # ---------------------------------------------------------------------------

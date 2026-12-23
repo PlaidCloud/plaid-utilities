@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import sqlalchemy
 
 from plaidcloud.utilities import panel_data
+from plaidcloud.utilities.tests.test_query import make_connection, make_mock_rpc
 
 
 def make_table(conn=None, **filters):
@@ -14,7 +15,6 @@ def make_table(conn=None, **filters):
                           sqlalchemy.Column('id', sqlalchemy.Integer), sqlalchemy.Column('amount', sqlalchemy.Integer))
     conn = conn or MagicMock()
     conn.get_table.return_value = sa
-    conn.rpc.analyze.table.search_by_name.return_value = [{'id': 'table1', 'paths': ['/']}]
     conn.execute.return_value = [{'n': 7}]
     with patch.dict('os.environ', {panel_data.PROJECT_ENV: 'p'}):
         return panel_data.table('t', conn=conn).filter(**filters), conn
@@ -96,25 +96,39 @@ class TestCountAndAggregate(unittest.TestCase):
         self.assertIn('LIMIT 1000', s)
 
 
-class TestMissingTable(unittest.TestCase):
-    def test_missing_table_raises_and_creates_nothing(self):
-        conn = MagicMock()
-        conn.rpc.analyze.table.search_by_name.return_value = []
-        with self.assertRaisesRegex(LookupError, 'no_such_table'):
-            panel_data.table('no_such_table', conn=conn)
-        conn.get_table.assert_not_called()
+class TestOpening(unittest.TestCase):
+    """Through a real `query.Connection`, so it is `query.Table` that finds the table or refuses it."""
 
-    def test_existing_table_is_opened_without_create(self):
-        t, conn = make_table()
-        conn.get_table.assert_called_once_with('t', create_on_missing=False)
-        conn.rpc.analyze.table.create.assert_not_called()
+    def open(self, name, **answers):
+        rpc = make_mock_rpc(**answers)
+        rpc.analyze.table.table.return_value = {'id': None}
+        self.api = rpc.analyze.table
+        return panel_data.table(name, conn=make_connection(rpc=rpc))
+
+    def requests(self):
+        return [call[0] for call in self.api.method_calls]
+
+    def test_missing_name_raises_and_creates_nothing(self):
+        with self.assertRaisesRegex(LookupError, 'no_such_table'):
+            self.open('no_such_table')
+        self.assertEqual(self.requests(), ['search_by_name'])
+
+    def test_unknown_id_raises_and_creates_nothing(self):
+        with self.assertRaisesRegex(LookupError, 'analyzetable_unknown'):
+            self.open('analyzetable_unknown')
+        self.assertEqual(self.requests(), ['table_meta', 'table'])
+
+    def test_existing_name_is_searched_for_once(self):
+        t = self.open('t', search_results=[{'id': 'analyzetable_t', 'paths': ['/']}],
+                      table_meta=[{'id': 'region', 'dtype': 'text'}])
+        self.assertIn('analyzetable_t', str(t._select(t._col('region'))))
+        self.assertEqual(self.requests(), ['search_by_name', 'table_meta'])
 
 
 class TestProject(unittest.TestCase):
     def _connect(self, env, **kwargs):
         with patch.dict('os.environ', env, clear=True), \
                 patch('plaidcloud.utilities.connect.PlaidConnection') as pc:
-            pc.return_value.rpc.analyze.table.search_by_name.return_value = [{'id': 'table1', 'paths': ['/']}]
             panel_data.table('t', **kwargs)
         return pc
 
