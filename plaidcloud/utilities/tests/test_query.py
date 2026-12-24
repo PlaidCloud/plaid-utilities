@@ -477,21 +477,14 @@ class TestCompiled(unittest.TestCase):
         )
         q, params = conn._compiled(sqlalchemy.select(tbl.c.a).where(tbl.c.a == 5))
         self.assertIsInstance(q, str)
-        self.assertNotIn('\n', q)
         self.assertIn('a', q)
         self.assertIn(5, params.values())
 
-    def test_compile_flattens_embedded_newlines_with_space(self):
-        # Raw multi-line SQL (e.g. an AI/hand-authored extract) carries newlines
-        # with NO trailing space. Flattening must replace each newline with a
-        # space, not drop it, or tokens weld across clause boundaries
-        # (`"driver_name"FROM`) and the statement no longer parses.
-        conn = make_connection()
-        raw = sqlalchemy.text('SELECT a."driver_name"\nFROM t a\nWHERE a.x > 0')
-        q, _params = conn._compiled(raw)
-        self.assertNotIn('\n', q)
-        self.assertNotIn('"driver_name"FROM', q)
-        self.assertIn('"driver_name" FROM', q)
+    def test_raw_sql_keeps_its_line_breaks(self):
+        # A line break ends a `--` comment, separates two words and can be part of a value
+        raw = 'SELECT a."driver_name" -- the name\nFROM t a\nWHERE a.region = \'North\nEast\''
+        q, _params = make_connection()._compiled(sqlalchemy.text(raw))
+        self.assertEqual(q, raw)
 
 
 # ---------------------------------------------------------------------------
