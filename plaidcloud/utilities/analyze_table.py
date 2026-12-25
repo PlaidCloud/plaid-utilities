@@ -141,10 +141,7 @@ def compiled(sa_query, dialect=None):
         raise ValueError('No dialect supplied — cannot compile SQL without the datastore dialect.')
     eng = sqlalchemy.create_engine(f'{dialect}://127.0.0.1/', paramstyle='pyformat')
     compiled_query = sa_query.compile(dialect=eng.dialect, compile_kwargs={"render_postcompile": True})
-    # Flatten to one line with a SPACE, not '': dropping the newline outright
-    # welds tokens across clause boundaries on multi-line SQL (`"col"FROM`,
-    # `aliasJOIN`), producing invalid SQL.
-    return str(compiled_query).replace('\n', ' '), compiled_query.params
+    return str(compiled_query), compiled_query.params
 
 
 def send_query(project, query, params=None, rpc=None):
