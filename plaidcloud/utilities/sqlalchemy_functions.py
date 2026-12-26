@@ -601,6 +601,16 @@ def compile_import_cast_databend(element, compiler, **kw):
 
 @compiles(import_cast, 'starrocks')
 def compile_import_cast_starrocks(element, compiler, **kw):
+    """Cast staged text to the target type on StarRocks.
+
+    An interval is stored as a DATETIME: epoch + duration. The text read is plaid's
+    ``_timedelta_text`` (``-1 days +23:59:59.5``; the remainder is never negative),
+    pandas' whole-day ``2 days``, and the bare ``HH:MM:SS`` spelling. A fraction of up
+    to 9 digits (pandas nanoseconds) is truncated to microseconds. Non-blank text that
+    matches none of these (``30 hours``) is NULL here by design; this library has no
+    SQL-side way to refuse it, so refusing it before the load is the caller's job (a
+    probe in plaid that casts to the target type is planned, none exists yet).
+    """
     col, dtype, date_format, trailing_negs = list(element.clauses)
     dtype = dtype.value
     datetime_format = date_format.value
@@ -615,7 +625,37 @@ def compile_import_cast_starrocks(element, compiler, **kw):
     elif dtype == 'time':
         return compiler.process(func.to_timestamp(col, 'HH24:MI:SS'), **kw)
     elif dtype == 'interval':
-        return compiler.process(col, **kw) + '::interval'
+        pattern = (
+            r'^\s*(?:(-?\d+)\s+days?(?:\s+\+?(\d+):(\d{2}):(\d{2})(?:\.(\d{1,9}))?)?'
+            r'|(\d+):(\d{2}):(\d{2})(?:\.(\d{1,9}))?)\s*$'
+        )
+
+        def capture_group(n: int):
+            return func.regexp_extract(col, pattern, n)
+
+        def number(*groups: int):
+            # the day form fills groups 1-5, the bare form 6-9; the other set is ''
+            text = sqlalchemy.case((capture_group(groups[0]) == '', capture_group(groups[1])), else_=capture_group(groups[0]))
+            return sqlalchemy.case((text == '', 0), else_=func.cast(text, sqlalchemy.BigInteger))
+
+        microseconds = (
+            number(1, 1) * 86400000000
+            + number(2, 6) * 3600000000
+            + number(3, 7) * 60000000
+            + number(4, 8) * 1000000
+            + func.cast(
+                func.rpad(func.substr(sqlalchemy.case((capture_group(5) == '', capture_group(9)), else_=capture_group(5)), 1, 6), 6, '0'),
+                sqlalchemy.BigInteger,
+            )
+        )
+        return compiler.process(
+            sqlalchemy.case(
+                (func.regexp(col, pattern) == 1,
+                 func.microseconds_add(func.cast('1970-01-01 00:00:00', sqlalchemy.DateTime), microseconds)),
+                else_=None
+            ),
+            **kw
+        )
     elif dtype == 'boolean':
         # sc-30414: mirror the Databend variant's 't'/'f'/'1'/'0' mapping.
         # A bare CAST('t' AS BOOLEAN) is NULL on StarRocks, so the three

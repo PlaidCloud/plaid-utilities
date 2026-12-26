@@ -4,6 +4,7 @@ import importlib.util
 import os
 import pickle
 import re
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -98,15 +99,74 @@ class TestImportCol(BaseTest):
         self.assertEqual(0.0, compiled.params['param_1'])
         self.assertEqual('9999999999999999999999999D9999999999999999999999999MI', compiled.params['to_number_1'])
 
-    def test_import_col_interval(self):
-        expr = sqlalchemy.func.import_col('Column1', 'interval', 'YYYY-MM-DD', False)
+
+class TestStarrocksIntervalImport(StarrocksTest):
+    """A duration is a DATETIME on StarRocks: 1970-01-01 00:00:00 + the duration."""
+
+    def _compiled(self):
+        expr = sf.import_col('Column1', 'interval', 'YYYY-MM-DD', False)
         compiled = expr.compile(dialect=self.eng.dialect, compile_kwargs={"render_postcompile": True})
-        self.assertEqual(('CASE WHEN (regexp_replace(%(import_col_1)s, %(regexp_replace_1)s, %(regexp_replace_2)s) = %(regexp_replace_3)s) '
-                         'THEN NULL ELSE %(import_col_1)s::interval END'), str(compiled))
-        self.assertEqual('Column1', compiled.params['import_col_1'])
-        self.assertEqual('\\s*', compiled.params['regexp_replace_1'])
-        self.assertEqual('', compiled.params['regexp_replace_2'])
-        self.assertEqual('', compiled.params['regexp_replace_3'])
+        return str(compiled), compiled.params
+
+    def test_is_datetime_arithmetic_not_an_interval_cast(self):
+        sql, _ = self._compiled()
+        self.assertNotIn('::interval', sql)
+        self.assertIn('microseconds_add(CAST(', sql)
+        self.assertTrue(sql.startswith('CASE WHEN (regexp_replace('))  # blank is NULL
+        self.assertIn('THEN NULL ELSE CASE WHEN (regexp(', sql)
+        self.assertTrue(sql.endswith(') END END'))  # no ELSE: unparseable is NULL
+
+    def test_typed_staging_keeps_the_cast_without_the_blank_check(self):
+        # Interval stages as TEXT, so typed staging keeps this cast; the converter nulls blanks itself.
+        flag_off_sql, _ = self._compiled()
+        with sf.typed_staging_compilation():
+            sql, _ = self._compiled()
+        self.assertTrue(sql.startswith('CASE WHEN (regexp('))
+        self.assertTrue(flag_off_sql.endswith(sql + ' END'))
+
+    def test_the_compiled_sql_lands_what_plaid_writes(self):
+        # Run the real SQL on sqlite with StarRocks' functions stood in for.
+        def regexp_extract(text, pattern, n):
+            m = re.search(pattern, text)
+            return (m.group(n) or '') if m else ''
+
+        def microseconds_add(base, n):
+            return str(datetime.datetime.fromisoformat(base) + datetime.timedelta(microseconds=n))
+
+        db = sqlite3.connect(':memory:')
+        db.create_function('regexp', 2, lambda text, pattern: int(re.search(pattern, text) is not None))
+        db.create_function('regexp_extract', 3, regexp_extract)
+        db.create_function('regexp_replace', 3, lambda text, pattern, repl: re.sub(pattern, repl, text))
+        db.create_function('rpad', 3, lambda text, n, pad: text.ljust(n, pad))
+        db.create_function('microseconds_add', 2, microseconds_add)
+
+        sql, params = self._compiled()
+        sql = re.sub(r'%\((\w+)\)s', r':\1', sql).replace('AS DATETIME', 'AS TEXT')
+
+        cases = {
+            '0 days 01:30:00': '1970-01-01 01:30:00',
+            '01:30:00': '1970-01-01 01:30:00',
+            '5 days 00:00:00': '1970-01-06 00:00:00',
+            '1 day 02:00:00': '1970-01-02 02:00:00',
+            '2 days 03:04:05': '1970-01-03 03:04:05',
+            '0 days 00:00:01.5': '1970-01-01 00:00:01.500000',
+            '0 days 00:00:00.000123': '1970-01-01 00:00:00.000123',
+            '2 days': '1970-01-03 00:00:00',
+            '-2 days': '1969-12-30 00:00:00',
+            '1 day': '1970-01-02 00:00:00',
+            '0 days 00:00:00.000000001': '1970-01-01 00:00:00',
+            '0 days 00:00:00.123456789': '1970-01-01 00:00:00.123456',
+            '-1 days +23:59:59': '1969-12-31 23:59:59',
+            '-1 days +21:00:00': '1969-12-31 21:00:00',
+            '': None,
+            '   ': None,
+            '30 hours': None,
+            'abc': None,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                row = db.execute(f'SELECT {sql}', {**params, 'import_col_1': text}).fetchone()
+                self.assertEqual(expected, row[0])
 
 
 class TestImportColDatabend(DatabendTest):
@@ -457,11 +517,6 @@ IMPORT_COL_SNAPSHOTS = {
          'param_1': 't', 'param_2': 'TRUE', 'param_3': '1', 'param_4': 'TRUE',
          'param_5': 'f', 'param_6': 'FALSE', 'param_7': '0', 'param_8': 'FALSE'},
     ),
-    ('starrocks', 'interval'): (
-        ('CASE WHEN (regexp_replace(%(import_col_1)s, %(regexp_replace_1)s, %(regexp_replace_2)s) = '
-         '%(regexp_replace_3)s) THEN NULL ELSE %(import_col_1)s::interval END'),
-        {'import_col_1': 'Column1', 'regexp_replace_1': '\\s*', 'regexp_replace_2': '', 'regexp_replace_3': ''},
-    ),
     ('starrocks', 'time'): (
         # %i, not %M: str_to_date reads MySQL specifiers, where %M is the month
         # name. See TestStarrocksDateFormatValues for the value-level proof.
@@ -600,7 +655,6 @@ class TestTypedStagingImportCol(unittest.TestCase):
         expected = {
             'greenplum': ('%(import_col_1)s::interval', {'import_col_1': 'Column1'}),
             'databend': ('to_interval(%(import_col_1)s)', {'import_col_1': 'Column1'}),
-            'starrocks': ('%(import_col_1)s::interval', {'import_col_1': 'Column1'}),
             'snowflake': CompileError,  # no GA INTERVAL type — same loud refusal as flag-off
         }
         for dialect, snapshot in expected.items():

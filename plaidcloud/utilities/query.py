@@ -526,8 +526,11 @@ class Connection:
         """Pandas-flavored wrapper method to the load data into PlaidCloud Table from a Dataframe
         bulk_insert_dataframe(table_object, df, append, chunk_size)
 
+        A duration column is saved as a date-time, 1970-01-01 00:00:00 + the duration, which is how StarRocks keeps a
+        duration. This holds for every warehouse, so a duration no longer reads back as an interval anywhere.
+
         Raises:
-            NotImplementedError: A column holds durations. Databend and StarRocks both refuse the Parquet pandas writes for one.
+            NotImplementedError: With append, a duration column goes into a table column that is already an interval.
         """
         try:
             import pyarrow as pa
@@ -537,15 +540,21 @@ class Connection:
             logger.debug('Empty dataframe - nothing to insert')
             return
 
+        table_meta_in = self.rpc.analyze.table.table_meta(project_id=self._project_id, table_id=table_object.id)
+
         durations = list(df.select_dtypes('timedelta'))
         if durations:
-            raise NotImplementedError(
-                f'Saving durations is not supported yet: column(s) {durations}. Convert each to a number first, such as its '
-                'seconds with .dt.total_seconds(), or to text.'
-            )
+            interval_cols = {rec['id'] for rec in table_meta_in or [] if rec['dtype'] == 'interval'}
+            if append and (clash := [c for c in durations if c in interval_cols]):
+                logger.warning('Refusing to append durations %s into existing interval columns of table %s', clash, table_object.id)
+                raise NotImplementedError(
+                    f'Saving durations into an existing interval column is not supported: column(s) {clash}. '
+                    'A duration is saved as a date-time, which an interval column would load as NULL.'
+                )
+            df = df.copy()
+            for col in durations:
+                df[col] = pd.Timestamp(0) + df[col]
 
-        # get table metadata for existing table object from analyze
-        table_meta_in = self.rpc.analyze.table.table_meta(project_id=self._project_id, table_id=table_object.id)
         cols_analyze = []
         col_order = []
         if table_meta_in and len(table_meta_in) > 0:

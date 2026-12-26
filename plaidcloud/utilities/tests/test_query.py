@@ -1311,13 +1311,27 @@ class TestBulkInsertDataframe(unittest.TestCase):
         self.conn.bulk_insert_dataframe(self.tbl, pd.DataFrame())
         self.rpc.analyze.table.create_data_load.assert_not_called()
 
-    def test_durations_are_refused_by_column_before_anything_is_staged(self):
-        took = pd.Series(pd.to_timedelta(['1 days', None]))
+    def test_durations_are_saved_as_date_times_from_the_epoch(self):
+        took = pd.Series(pd.to_timedelta(['1 days 01:30:00', '-1 days +23:00:00', None]))
+        self.rpc.analyze.table.create_data_load.return_value = {'load_type': 'parquet', 'upload_path': 'somewhere'}
         for unit in ('ns', 'us'):
             with self.subTest(unit=unit):
-                df = pd.DataFrame({'a': [1.0, 2.0], 'took': took.astype(f'timedelta64[{unit}]')})
-                with self.assertRaisesRegex(NotImplementedError, r"column\(s\) \['took'\]"):
+                df = pd.DataFrame({'a': [1.0, 2.0, 3.0], 'took': took.astype(f'timedelta64[{unit}]')})
+                with patch.object(pd.DataFrame, 'to_parquet', autospec=True) as to_parquet, \
+                        patch.object(self.conn, '_upload', return_value=None):
                     self.conn.bulk_insert_dataframe(self.tbl, df)
+                saved = to_parquet.call_args.args[0]
+                self.assertEqual(
+                    [pd.Timestamp('1970-01-02 01:30:00'), pd.Timestamp('1969-12-31 23:00:00'), True],
+                    [*saved['took'].iloc[:2], pd.isna(saved['took'].iloc[2])],
+                )
+                self.assertTrue(pd.api.types.is_timedelta64_dtype(df['took']))  # the caller's frame is untouched
+
+    def test_a_duration_appended_to_an_interval_column_is_refused(self):
+        self.rpc.analyze.table.table_meta.return_value = [{'id': 'a', 'dtype': 'numeric'}, {'id': 'took', 'dtype': 'interval'}]
+        df = pd.DataFrame({'a': [1.0], 'took': pd.to_timedelta(['1 days'])})
+        with self.assertRaisesRegex(NotImplementedError, r"column\(s\) \['took'\]"):
+            self.conn.bulk_insert_dataframe(self.tbl, df, append=True)
         self.rpc.analyze.table.create_data_load.assert_not_called()
 
     def test_parquet_path_invoked(self):
