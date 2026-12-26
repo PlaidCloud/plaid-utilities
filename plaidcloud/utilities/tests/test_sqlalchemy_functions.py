@@ -98,15 +98,54 @@ class TestImportCol(BaseTest):
         self.assertEqual(0.0, compiled.params['param_1'])
         self.assertEqual('9999999999999999999999999D9999999999999999999999999MI', compiled.params['to_number_1'])
 
-    def test_import_col_interval(self):
-        expr = sqlalchemy.func.import_col('Column1', 'interval', 'YYYY-MM-DD', False)
+
+class TestStarrocksIntervalImport(StarrocksTest):
+    """A duration is a DATETIME on StarRocks: 1970-01-01 00:00:00 + the duration (sc-42431)."""
+
+    def _compiled(self):
+        expr = sf.import_col('Column1', 'interval', 'YYYY-MM-DD', False)
         compiled = expr.compile(dialect=self.eng.dialect, compile_kwargs={"render_postcompile": True})
-        self.assertEqual(('CASE WHEN (regexp_replace(%(import_col_1)s, %(regexp_replace_1)s, %(regexp_replace_2)s) = %(regexp_replace_3)s) '
-                         'THEN NULL ELSE %(import_col_1)s::interval END'), str(compiled))
-        self.assertEqual('Column1', compiled.params['import_col_1'])
-        self.assertEqual('\\s*', compiled.params['regexp_replace_1'])
-        self.assertEqual('', compiled.params['regexp_replace_2'])
-        self.assertEqual('', compiled.params['regexp_replace_3'])
+        return str(compiled), compiled.params
+
+    def test_is_datetime_arithmetic_not_an_interval_cast(self):
+        sql, _ = self._compiled()
+        self.assertNotIn('::interval', sql)
+        self.assertIn('microseconds_add(CAST(', sql)
+        self.assertTrue(sql.startswith('CASE WHEN (regexp_replace('))  # blank is NULL
+        self.assertIn('THEN NULL ELSE CASE WHEN (regexp(', sql)
+        self.assertTrue(sql.endswith(') END END'))  # no ELSE: unparseable is NULL
+
+    def test_the_pattern_reads_what_plaid_writes(self):
+        # The pattern is a bound parameter, so check it against plaid's spellings
+        # (_timedelta_text) and evaluate the arithmetic the SQL does.
+        _, params = self._compiled()
+        pattern = next(v for v in params.values() if isinstance(v, str) and 'days?' in v)
+        epoch = datetime.datetime(1970, 1, 1)
+
+        def landed(text):
+            m = re.match(pattern, text)
+            if not m:
+                return None
+            days, h, mi, sec, frac = m.groups()
+            micro = (int(days or 0) * 86400 + int(h) * 3600 + int(mi) * 60 + int(sec)) * 1000000 + int((frac or '').ljust(6, '0'))
+            return epoch + datetime.timedelta(microseconds=micro)
+
+        cases = {
+            '0 days 01:30:00': datetime.datetime(1970, 1, 1, 1, 30),
+            '01:30:00': datetime.datetime(1970, 1, 1, 1, 30),
+            '5 days 00:00:00': datetime.datetime(1970, 1, 6),
+            '1 day 02:00:00': datetime.datetime(1970, 1, 2, 2),
+            '2 days 03:04:05': datetime.datetime(1970, 1, 3, 3, 4, 5),
+            '0 days 00:00:01.5': datetime.datetime(1970, 1, 1, 0, 0, 1, 500000),
+            '0 days 00:00:00.000123': datetime.datetime(1970, 1, 1, 0, 0, 0, 123),
+            '-1 days +23:59:59': datetime.datetime(1969, 12, 31, 23, 59, 59),
+            '-1 days +21:00:00': datetime.datetime(1969, 12, 31, 21),
+            '30 hours': None,
+            'abc': None,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(expected, landed(text))
 
 
 class TestImportColDatabend(DatabendTest):
@@ -457,11 +496,6 @@ IMPORT_COL_SNAPSHOTS = {
          'param_1': 't', 'param_2': 'TRUE', 'param_3': '1', 'param_4': 'TRUE',
          'param_5': 'f', 'param_6': 'FALSE', 'param_7': '0', 'param_8': 'FALSE'},
     ),
-    ('starrocks', 'interval'): (
-        ('CASE WHEN (regexp_replace(%(import_col_1)s, %(regexp_replace_1)s, %(regexp_replace_2)s) = '
-         '%(regexp_replace_3)s) THEN NULL ELSE %(import_col_1)s::interval END'),
-        {'import_col_1': 'Column1', 'regexp_replace_1': '\\s*', 'regexp_replace_2': '', 'regexp_replace_3': ''},
-    ),
     ('starrocks', 'time'): (
         # %i, not %M: str_to_date reads MySQL specifiers, where %M is the month
         # name. See TestStarrocksDateFormatValues for the value-level proof.
@@ -600,7 +634,6 @@ class TestTypedStagingImportCol(unittest.TestCase):
         expected = {
             'greenplum': ('%(import_col_1)s::interval', {'import_col_1': 'Column1'}),
             'databend': ('to_interval(%(import_col_1)s)', {'import_col_1': 'Column1'}),
-            'starrocks': ('%(import_col_1)s::interval', {'import_col_1': 'Column1'}),
             'snowflake': CompileError,  # no GA INTERVAL type — same loud refusal as flag-off
         }
         for dialect, snapshot in expected.items():

@@ -526,8 +526,7 @@ class Connection:
         """Pandas-flavored wrapper method to the load data into PlaidCloud Table from a Dataframe
         bulk_insert_dataframe(table_object, df, append, chunk_size)
 
-        Raises:
-            NotImplementedError: A column holds durations. Databend and StarRocks both refuse the Parquet pandas writes for one.
+        A duration column is saved as a date-time, 1970-01-01 00:00:00 + the duration, as the warehouses keep one.
         """
         try:
             import pyarrow as pa
@@ -537,12 +536,9 @@ class Connection:
             logger.debug('Empty dataframe - nothing to insert')
             return
 
-        durations = list(df.select_dtypes('timedelta'))
-        if durations:
-            raise NotImplementedError(
-                f'Saving durations is not supported yet: column(s) {durations}. Convert each to a number first, such as its '
-                'seconds with .dt.total_seconds(), or to text.'
-            )
+        # Databend and StarRocks refuse the Parquet pandas writes for a duration
+        epoch = pd.Timestamp(0)
+        df = df.assign(**{col: epoch + df[col] for col in df.select_dtypes('timedelta')})
 
         # get table metadata for existing table object from analyze
         table_meta_in = self.rpc.analyze.table.table_meta(project_id=self._project_id, table_id=table_object.id)

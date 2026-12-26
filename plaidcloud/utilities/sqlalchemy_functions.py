@@ -615,7 +615,27 @@ def compile_import_cast_starrocks(element, compiler, **kw):
     elif dtype == 'time':
         return compiler.process(func.to_timestamp(col, 'HH24:MI:SS'), **kw)
     elif dtype == 'interval':
-        return compiler.process(col, **kw) + '::interval'
+        # A duration is stored as a DATETIME: epoch + duration. Matches plaid's
+        # _timedelta_text ('-1 days +23:59:59.5'; the remainder is never negative)
+        # and the bare 'HH:MM:SS' spelling. Anything else is NULL.
+        pattern = r'^\s*(?:(-?\d+)\s+days?\s+)?\+?(\d+):(\d{2}):(\d{2})(?:\.(\d{1,6}))?\s*$'
+        part = lambda n: func.regexp_extract(col, pattern, n)
+        days = sqlalchemy.case((part(1) == '', 0), else_=func.cast(part(1), sqlalchemy.BigInteger))
+        microseconds = (
+            days * 86400000000
+            + func.cast(part(2), sqlalchemy.BigInteger) * 3600000000
+            + func.cast(part(3), sqlalchemy.BigInteger) * 60000000
+            + func.cast(part(4), sqlalchemy.BigInteger) * 1000000
+            + func.cast(func.rpad(part(5), 6, '0'), sqlalchemy.BigInteger)
+        )
+        return compiler.process(
+            sqlalchemy.case(
+                (func.regexp(col, pattern) == 1,
+                 func.microseconds_add(func.cast('1970-01-01 00:00:00', sqlalchemy.DateTime), microseconds)),
+                else_=None
+            ),
+            **kw
+        )
     elif dtype == 'boolean':
         # sc-30414: mirror the Databend variant's 't'/'f'/'1'/'0' mapping.
         # A bare CAST('t' AS BOOLEAN) is NULL on StarRocks, so the three
