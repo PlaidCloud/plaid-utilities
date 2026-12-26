@@ -4,6 +4,7 @@ import importlib.util
 import os
 import pickle
 import re
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -100,7 +101,7 @@ class TestImportCol(BaseTest):
 
 
 class TestStarrocksIntervalImport(StarrocksTest):
-    """A duration is a DATETIME on StarRocks: 1970-01-01 00:00:00 + the duration (sc-42431)."""
+    """A duration is a DATETIME on StarRocks: 1970-01-01 00:00:00 + the duration."""
 
     def _compiled(self):
         expr = sf.import_col('Column1', 'interval', 'YYYY-MM-DD', False)
@@ -115,37 +116,52 @@ class TestStarrocksIntervalImport(StarrocksTest):
         self.assertIn('THEN NULL ELSE CASE WHEN (regexp(', sql)
         self.assertTrue(sql.endswith(') END END'))  # no ELSE: unparseable is NULL
 
-    def test_the_pattern_reads_what_plaid_writes(self):
-        # The pattern is a bound parameter, so check it against plaid's spellings
-        # (_timedelta_text) and evaluate the arithmetic the SQL does.
-        _, params = self._compiled()
-        pattern = next(v for v in params.values() if isinstance(v, str) and 'days?' in v)
-        epoch = datetime.datetime(1970, 1, 1)
+    def test_typed_staging_keeps_the_cast_without_the_blank_check(self):
+        # Interval stages as TEXT, so typed staging keeps this cast; the converter nulls blanks itself.
+        flag_off_sql, _ = self._compiled()
+        with sf.typed_staging_compilation():
+            sql, _ = self._compiled()
+        self.assertTrue(sql.startswith('CASE WHEN (regexp('))
+        self.assertTrue(flag_off_sql.endswith(sql + ' END'))
 
-        def landed(text):
-            m = re.match(pattern, text)
-            if not m:
-                return None
-            days, h, mi, sec, frac = m.groups()
-            micro = (int(days or 0) * 86400 + int(h) * 3600 + int(mi) * 60 + int(sec)) * 1000000 + int((frac or '').ljust(6, '0'))
-            return epoch + datetime.timedelta(microseconds=micro)
+    def test_the_compiled_sql_lands_what_plaid_writes(self):
+        # Run the real SQL on sqlite with StarRocks' functions stood in for.
+        def regexp_extract(text, pattern, n):
+            m = re.search(pattern, text)
+            return (m.group(n) or '') if m else ''
+
+        def microseconds_add(base, n):
+            return str(datetime.datetime.fromisoformat(base) + datetime.timedelta(microseconds=n))
+
+        db = sqlite3.connect(':memory:')
+        db.create_function('regexp', 2, lambda text, pattern: int(re.search(pattern, text) is not None))
+        db.create_function('regexp_extract', 3, regexp_extract)
+        db.create_function('regexp_replace', 3, lambda text, pattern, repl: re.sub(pattern, repl, text))
+        db.create_function('rpad', 3, lambda text, n, pad: text.ljust(n, pad))
+        db.create_function('microseconds_add', 2, microseconds_add)
+
+        sql, params = self._compiled()
+        sql = re.sub(r'%\((\w+)\)s', r':\1', sql).replace('AS DATETIME', 'AS TEXT')
 
         cases = {
-            '0 days 01:30:00': datetime.datetime(1970, 1, 1, 1, 30),
-            '01:30:00': datetime.datetime(1970, 1, 1, 1, 30),
-            '5 days 00:00:00': datetime.datetime(1970, 1, 6),
-            '1 day 02:00:00': datetime.datetime(1970, 1, 2, 2),
-            '2 days 03:04:05': datetime.datetime(1970, 1, 3, 3, 4, 5),
-            '0 days 00:00:01.5': datetime.datetime(1970, 1, 1, 0, 0, 1, 500000),
-            '0 days 00:00:00.000123': datetime.datetime(1970, 1, 1, 0, 0, 0, 123),
-            '-1 days +23:59:59': datetime.datetime(1969, 12, 31, 23, 59, 59),
-            '-1 days +21:00:00': datetime.datetime(1969, 12, 31, 21),
+            '0 days 01:30:00': '1970-01-01 01:30:00',
+            '01:30:00': '1970-01-01 01:30:00',
+            '5 days 00:00:00': '1970-01-06 00:00:00',
+            '1 day 02:00:00': '1970-01-02 02:00:00',
+            '2 days 03:04:05': '1970-01-03 03:04:05',
+            '0 days 00:00:01.5': '1970-01-01 00:00:01.500000',
+            '0 days 00:00:00.000123': '1970-01-01 00:00:00.000123',
+            '-1 days +23:59:59': '1969-12-31 23:59:59',
+            '-1 days +21:00:00': '1969-12-31 21:00:00',
+            '': None,
+            '   ': None,
             '30 hours': None,
             'abc': None,
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
-                self.assertEqual(expected, landed(text))
+                row = db.execute(f'SELECT {sql}', {**params, 'import_col_1': text}).fetchone()
+                self.assertEqual(expected, row[0])
 
 
 class TestImportColDatabend(DatabendTest):

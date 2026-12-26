@@ -619,7 +619,10 @@ def compile_import_cast_starrocks(element, compiler, **kw):
         # _timedelta_text ('-1 days +23:59:59.5'; the remainder is never negative)
         # and the bare 'HH:MM:SS' spelling. Anything else is NULL.
         pattern = r'^\s*(?:(-?\d+)\s+days?\s+)?\+?(\d+):(\d{2}):(\d{2})(?:\.(\d{1,6}))?\s*$'
-        part = lambda n: func.regexp_extract(col, pattern, n)
+
+        def part(n):
+            return func.regexp_extract(col, pattern, n)
+
         days = sqlalchemy.case((part(1) == '', 0), else_=func.cast(part(1), sqlalchemy.BigInteger))
         microseconds = (
             days * 86400000000

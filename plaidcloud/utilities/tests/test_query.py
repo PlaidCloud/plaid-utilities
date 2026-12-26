@@ -1327,6 +1327,13 @@ class TestBulkInsertDataframe(unittest.TestCase):
                 )
                 self.assertTrue(pd.api.types.is_timedelta64_dtype(df['took']))  # the caller's frame is untouched
 
+    def test_a_duration_appended_to_an_interval_column_is_refused(self):
+        self.rpc.analyze.table.table_meta.return_value = [{'id': 'a', 'dtype': 'numeric'}, {'id': 'took', 'dtype': 'interval'}]
+        df = pd.DataFrame({'a': [1.0], 'took': pd.to_timedelta(['1 days'])})
+        with self.assertRaisesRegex(NotImplementedError, r"column\(s\) \['took'\]"):
+            self.conn.bulk_insert_dataframe(self.tbl, df, append=True)
+        self.rpc.analyze.table.create_data_load.assert_not_called()
+
     def test_parquet_path_invoked(self):
         df = pd.DataFrame({'a': [1.0, 2.0], 'b': ['x', 'y']})
         self.rpc.analyze.table.create_data_load.return_value = {
