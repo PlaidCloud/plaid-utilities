@@ -540,14 +540,13 @@ class Connection:
             logger.debug('Empty dataframe - nothing to insert')
             return
 
-        # get table metadata for existing table object from analyze
         table_meta_in = self.rpc.analyze.table.table_meta(project_id=self._project_id, table_id=table_object.id)
 
-        # Databend and StarRocks refuse the Parquet pandas writes for a duration
         durations = list(df.select_dtypes('timedelta'))
         if durations:
             interval_cols = {rec['id'] for rec in table_meta_in or [] if rec['dtype'] == 'interval'}
             if append and (clash := [c for c in durations if c in interval_cols]):
+                logger.warning('Refusing to append durations %s into existing interval columns of table %s', clash, table_object.id)
                 raise NotImplementedError(
                     f'Saving durations into an existing interval column is not supported: column(s) {clash}. '
                     'A duration is saved as a date-time, which an interval column would load as NULL.'

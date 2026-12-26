@@ -601,6 +601,16 @@ def compile_import_cast_databend(element, compiler, **kw):
 
 @compiles(import_cast, 'starrocks')
 def compile_import_cast_starrocks(element, compiler, **kw):
+    """Cast staged text to the target type on StarRocks.
+
+    An interval is stored as a DATETIME: epoch + duration. The text read is plaid's
+    ``_timedelta_text`` (``-1 days +23:59:59.5``; the remainder is never negative),
+    pandas' whole-day ``2 days``, and the bare ``HH:MM:SS`` spelling. A fraction of up
+    to 9 digits (pandas nanoseconds) is truncated to microseconds. Non-blank text that
+    matches none of these (``30 hours``) is NULL here by design; this library has no
+    SQL-side way to refuse it, so refusing it before the load is the caller's job (a
+    probe in plaid that casts to the target type is planned, none exists yet).
+    """
     col, dtype, date_format, trailing_negs = list(element.clauses)
     dtype = dtype.value
     datetime_format = date_format.value
@@ -615,21 +625,28 @@ def compile_import_cast_starrocks(element, compiler, **kw):
     elif dtype == 'time':
         return compiler.process(func.to_timestamp(col, 'HH24:MI:SS'), **kw)
     elif dtype == 'interval':
-        # A duration is stored as a DATETIME: epoch + duration. Matches plaid's
-        # _timedelta_text ('-1 days +23:59:59.5'; the remainder is never negative)
-        # and the bare 'HH:MM:SS' spelling. Anything else is NULL.
-        pattern = r'^\s*(?:(-?\d+)\s+days?\s+)?\+?(\d+):(\d{2}):(\d{2})(?:\.(\d{1,6}))?\s*$'
+        pattern = (
+            r'^\s*(?:(-?\d+)\s+days?(?:\s+\+?(\d+):(\d{2}):(\d{2})(?:\.(\d{1,9}))?)?'
+            r'|(\d+):(\d{2}):(\d{2})(?:\.(\d{1,9}))?)\s*$'
+        )
 
-        def part(n):
+        def capture_group(n: int):
             return func.regexp_extract(col, pattern, n)
 
-        days = sqlalchemy.case((part(1) == '', 0), else_=func.cast(part(1), sqlalchemy.BigInteger))
+        def number(*groups: int):
+            # the day form fills groups 1-5, the bare form 6-9; the other set is ''
+            text = sqlalchemy.case((capture_group(groups[0]) == '', capture_group(groups[1])), else_=capture_group(groups[0]))
+            return sqlalchemy.case((text == '', 0), else_=func.cast(text, sqlalchemy.BigInteger))
+
         microseconds = (
-            days * 86400000000
-            + func.cast(part(2), sqlalchemy.BigInteger) * 3600000000
-            + func.cast(part(3), sqlalchemy.BigInteger) * 60000000
-            + func.cast(part(4), sqlalchemy.BigInteger) * 1000000
-            + func.cast(func.rpad(part(5), 6, '0'), sqlalchemy.BigInteger)
+            number(1, 1) * 86400000000
+            + number(2, 6) * 3600000000
+            + number(3, 7) * 60000000
+            + number(4, 8) * 1000000
+            + func.cast(
+                func.rpad(func.substr(sqlalchemy.case((capture_group(5) == '', capture_group(9)), else_=capture_group(5)), 1, 6), 6, '0'),
+                sqlalchemy.BigInteger,
+            )
         )
         return compiler.process(
             sqlalchemy.case(
