@@ -3315,6 +3315,44 @@ class TestAggregateProjectionRefusal(TestSQLExpression):
             ),
         )
 
+    def test_dont_group_with_a_non_aggregating_expression_is_refused(self):
+        with self.assertRaises(se.SQLExpressionError) as raised:
+            self.render(
+                self.grouped_region,
+                {'target': 'note_text', 'dtype': 'text', 'agg': 'dont_group',
+                 'expression': 'func.cast(table1.note, sqlalchemy.Text)'},
+            )
+        self.assertIn("'note_text'", str(raised.exception))
+        self.assertIn('neither grouped nor aggregated', str(raised.exception))
+
+    def test_dont_group_expression_over_a_grouped_column_still_renders(self):
+        self.render(
+            self.grouped_region,
+            {'target': 'region_copy', 'dtype': 'text', 'agg': 'dont_group', 'expression': 'table1.region'},
+        )
+
+    def test_dont_group_expression_with_a_function_still_renders(self):
+        self.render(
+            self.grouped_region,
+            {'target': 'note_lower', 'dtype': 'text', 'agg': 'dont_group', 'expression': 'func.lower(table1.note)'},
+        )
+
+    def test_dont_group_expression_shapes_that_supply_their_own_aggregate_still_render(self):
+        """The exemption protects these converter shapes; a tightening to an aggregate-name
+        list must not refuse them."""
+        for label, expression in (
+            ('cast of an aggregate', 'func.cast(func.sum(table1.amount), sqlalchemy.Text)'),
+            ('min_by first', 'func.min_by(table1.note, table1.amount)'),
+            ('max_by last', 'func.max_by(table1.note, table1.amount)'),
+            ('window', 'func.sum(table1.amount).over()'),
+            ('scalar subquery', 'sqlalchemy.select(func.max(table1.amount)).scalar_subquery()'),
+        ):
+            with self.subTest(shape=label):
+                self.render(
+                    self.grouped_region,
+                    {'target': 'picked', 'dtype': 'text', 'agg': 'dont_group', 'expression': expression},
+                )
+
     def test_dont_group_on_an_already_grouped_source_column_still_renders(self):
         """`SELECT region, region AS region_copy ... GROUP BY region` is legal SQL."""
         self.assertEqual(
