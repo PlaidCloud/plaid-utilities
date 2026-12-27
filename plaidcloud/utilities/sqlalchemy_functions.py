@@ -3603,13 +3603,19 @@ def compile_vector_distance_starrocks(element, compiler, **kw):
         # range is roughly [-1.2e-7, 2]. Do NOT add a `distance >= 0` or
         # `BETWEEN 0 AND 2` sanity filter downstream: it would silently drop exact
         # matches, which are the top hit.
-        return compiler.process((1 - func.cosine_similarity(left, right)).self_group(), **kw)
-    if metric == 'l2':
-        return compiler.process(func.sqrt(func.l2_distance(left, right)), **kw)
-    raise CompileError(
-        f'vector_distance metric {metric!r} is not one of {VECTOR_DISTANCE_METRICS}; '
-        'inner product is excluded because it is not a distance on unnormalized vectors'
-    )
+        distance = (1 - func.cosine_similarity(left, right)).self_group()
+    elif metric == 'l2':
+        distance = func.sqrt(func.l2_distance(left, right))
+    else:
+        raise CompileError(
+            f'vector_distance metric {metric!r} is not one of {VECTOR_DISTANCE_METRICS}; '
+            'inner product is excluded because it is not a distance on unnormalized vectors'
+        )
+    # float32 accumulator overflow comes back as nan (cosine) or inf (l2) on 4.1.3, where
+    # the cross-engine contract says NULL. StarRocks 4.1 has no is_nan/is_inf, and nan and
+    # inf both fail BETWEEN while every finite float32 passes, so this changes no finite
+    # result (NULL input stays NULL).
+    return compiler.process(case((distance.between(-1e300, 1e300), distance)), **kw)
 
 
 @compiles(vector_distance, 'snowflake')

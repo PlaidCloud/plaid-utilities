@@ -3268,12 +3268,15 @@ class TestStarrocksDefaultOkSweepMembership(unittest.TestCase):
 # over unverified formulas is worse than no badge.
 
 class TestVectorDistanceStarrocks(StarrocksTest):
+    COSINE = 'CASE WHEN ((1 - cosine_similarity(a, b)) BETWEEN -1e+300 AND 1e+300) THEN (1 - cosine_similarity(a, b)) END'
+    L2 = 'CASE WHEN (sqrt(l2_distance(a, b)) BETWEEN -1e+300 AND 1e+300) THEN sqrt(l2_distance(a, b)) END'
+
     def _sql(self, metric):
         expr = sqlalchemy.func.vector_distance(metric, sqlalchemy.column('a'), sqlalchemy.column('b'))
         return str(expr.compile(dialect=self.eng.dialect, compile_kwargs={"literal_binds": True}))
 
     def test_cosine_is_one_minus_similarity(self):
-        self.assertEqual('(1 - cosine_similarity(a, b))', self._sql('cosine'))
+        self.assertEqual(self.COSINE, self._sql('cosine'))
 
     def test_the_cosine_group_survives_enclosing_arithmetic(self):
         # The grouping is the whole point: SQLAlchemy sees the outer element as a
@@ -3285,7 +3288,7 @@ class TestVectorDistanceStarrocks(StarrocksTest):
         # and displayed scores wrong while ranking survives), so pin the composition
         # rather than only the bare string.
         vd = sqlalchemy.func.vector_distance('cosine', sqlalchemy.column('a'), sqlalchemy.column('b'))
-        inner = '(1 - cosine_similarity(a, b))'
+        inner = self.COSINE
         for label, expr, expected in (
             ('scaled', vd * 2, f'{inner} * 2'),
             ('similarity round trip', 1 - vd, f'1 - {inner}'),
@@ -3299,7 +3302,7 @@ class TestVectorDistanceStarrocks(StarrocksTest):
 
     def test_l2_needs_no_group_being_a_bare_call(self):
         vd = sqlalchemy.func.vector_distance('l2', sqlalchemy.column('a'), sqlalchemy.column('b'))
-        self.assertEqual('sqrt(l2_distance(a, b)) * 2', str((vd * 2).compile(
+        self.assertEqual(self.L2 + ' * 2', str((vd * 2).compile(
             dialect=self.eng.dialect, compile_kwargs={"literal_binds": True})))
 
     def test_l2_wraps_starrocks_squared_distance_in_sqrt(self):
@@ -3311,19 +3314,23 @@ class TestVectorDistanceStarrocks(StarrocksTest):
         # a string assertion on today's output. The semantic pin is Tier 2's
         # test_squared_l2_is_caught plus the live diff, which is the only thing that
         # can tell a distance from its square.
-        self.assertEqual('sqrt(l2_distance(a, b))', self._sql('l2'))
+        self.assertEqual(self.L2, self._sql('l2'))
 
-    def test_neither_metric_masks_a_null_distance(self):
-        # Large-magnitude vectors overflow StarRocks' float32 accumulator and
-        # both metrics return NULL silently (sc-30350, measured). Masking that
-        # here would turn a visible NULL into an invisible wrong answer; the
-        # ORDER BY guard belongs to the search step (sc-30370). This fails if
-        # someone later "fixes" the NULL at the wrong layer.
-        for metric in sf.VECTOR_DISTANCE_METRICS:
+    def test_non_finite_distance_maps_to_null_not_a_sentinel(self):
+        # float32 accumulator overflow returns nan (cosine) / inf (l2) on 4.1.3 where
+        # the cross-engine contract says NULL. StarRocks has no is_nan/is_inf, so the
+        # finite test is BETWEEN (false for nan and inf) with no ELSE, hence NULL. No
+        # sentinel value may stand in for it.
+        for metric, distance in (
+            ('cosine', '(1 - cosine_similarity(a, b))'),
+            ('l2', 'sqrt(l2_distance(a, b))'),
+        ):
             with self.subTest(metric=metric):
+                self.assertEqual(
+                    f'CASE WHEN ({distance} BETWEEN -1e+300 AND 1e+300) THEN {distance} END',
+                    self._sql(metric))
                 sql = self._sql(metric).upper()
-                for masker in ('COALESCE', 'IFNULL', 'ISNULL(', 'NVL', 'NULLIF',
-                               'IS NULL', 'IF(', 'CASE WHEN'):
+                for masker in ('COALESCE', 'IFNULL', 'ISNULL(', 'NVL', 'ELSE'):
                     self.assertNotIn(masker, sql)
 
     def test_an_unknown_metric_is_refused_by_name(self):

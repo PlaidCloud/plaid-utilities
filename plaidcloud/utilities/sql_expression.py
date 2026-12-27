@@ -1463,6 +1463,16 @@ def _has_top_level_aggregate(element):
     return any(_has_top_level_aggregate(child) for child in element.get_children())
 
 
+def _has_no_function_window_or_subquery(clause):
+    """Whether a built clause holds no function, window or subquery, so it cannot supply its own
+    aggregate."""
+    return not any(
+        isinstance(e, (sqlalchemy.sql.functions.FunctionElement, sqlalchemy.sql.elements.Over,
+                       sqlalchemy.sql.selectable.SelectBase))
+        for e in visitors.iterate(clause)
+    )
+
+
 def _dtype_can(dtype, capability):
     """Whether the registry lets `dtype` do `capability`. An unrecognised dtype answers True,
     so this only ever narrows the advice, never the refusal."""
@@ -1507,7 +1517,7 @@ def assert_aggregate_projection_is_groupable(
     tables: list[sqlalchemy.Table], target_columns: list[dict], source_columns: list[list[dict]],
     grouping_columns: list[sqlalchemy.ColumnElement], table_numbering_start: int = 1,
     tables_by_alias: dict | None = None, use_row_number_for_serial: bool = True,
-    select_clauses: dict | None = None,
+    select_clauses: dict[int, sqlalchemy.ColumnElement] | None = None,
 ) -> None:
     """Refuse an aggregate config that projects a bare source column which is neither grouped
     nor aggregated.
@@ -1563,11 +1573,7 @@ def assert_aggregate_projection_is_groupable(
             clause = (select_clauses or {}).get(id(tc))
             if (
                 clause is not None and is_passthrough_agg(tc.get('agg'))
-                and not any(
-                    isinstance(e, (sqlalchemy.sql.functions.FunctionElement, sqlalchemy.sql.elements.Over,
-                                   sqlalchemy.sql.selectable.SelectBase))
-                    for e in visitors.iterate(clause)
-                )
+                and _has_no_function_window_or_subquery(clause)
                 and _columns_in([clause]) - grouped_keys
             ):
                 raise SQLExpressionError(
