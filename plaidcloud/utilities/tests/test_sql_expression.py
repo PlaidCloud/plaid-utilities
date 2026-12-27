@@ -3315,6 +3315,22 @@ class TestAggregateProjectionRefusal(TestSQLExpression):
             ),
         )
 
+    def test_dont_group_with_a_non_aggregating_expression_is_refused(self):
+        with self.assertRaises(se.SQLExpressionError) as raised:
+            self.render(
+                self.grouped_region,
+                {'target': 'note_text', 'dtype': 'text', 'agg': 'dont_group',
+                 'expression': 'func.cast(table1.note, sqlalchemy.Text)'},
+            )
+        self.assertIn("'note_text'", str(raised.exception))
+        self.assertIn('neither grouped nor aggregated', str(raised.exception))
+
+    def test_dont_group_expression_over_a_grouped_column_still_renders(self):
+        self.render(
+            self.grouped_region,
+            {'target': 'region_copy', 'dtype': 'text', 'agg': 'dont_group', 'expression': 'table1.region'},
+        )
+
     def test_dont_group_on_an_already_grouped_source_column_still_renders(self):
         """`SELECT region, region AS region_copy ... GROUP BY region` is legal SQL."""
         self.assertEqual(

@@ -3552,3 +3552,50 @@ class TestDatabricksBareDecimal(DatabricksTest):
         self.assertTrue(sql.endswith(" AS DECIMAL(38, 10)) AS INT)"), sql)
         self.assertNotIn('trunc(', sql)
         self.assertNotIn('round(', sql)
+
+
+def _compile_as(expr, dialect_name):
+    d = DefaultDialect()
+    d.name = dialect_name
+    return str(expr.compile(dialect=d, compile_kwargs={"literal_binds": True}))
+
+
+class TestArrayTailAcrossDialects(unittest.TestCase):
+    def test_array_tail_snowflake_is_array_slice(self):
+        self.assertEqual('ARRAY_SLICE(a, 2 - 1, ARRAY_SIZE(a))',
+                         _compile_as(sqlalchemy.func.array_tail(sqlalchemy.column('a'), 2), 'snowflake'))
+
+    def test_array_tail_databricks_is_slice_with_size(self):
+        self.assertEqual('slice(a, 2, size(a))',
+                         _compile_as(sqlalchemy.func.array_tail(sqlalchemy.column('a'), 2), 'databricks'))
+
+    @unittest.skipUnless(importlib.util.find_spec('duckdb'), 'duckdb not installed')
+    def test_array_tail_duckdb_executes(self):
+        import duckdb
+        sql = _compile_as(sqlalchemy.func.array_tail(sqlalchemy.literal_column('[1, 2, 3]'), 2), 'duckdb')
+        self.assertEqual([2, 3], duckdb.connect().execute(f'select {sql}').fetchone()[0])
+
+    def test_array_tail_past_the_end_is_empty_on_duckdb(self):
+        if not importlib.util.find_spec('duckdb'):
+            self.skipTest('duckdb not installed')
+        import duckdb
+        sql = _compile_as(sqlalchemy.func.array_tail(sqlalchemy.literal_column('[1, 2, 3]'), 4), 'duckdb')
+        self.assertEqual([], duckdb.connect().execute(f'select {sql}').fetchone()[0])
+
+
+class TestAlteryxFunctionsAcrossDialects(unittest.TestCase):
+    def test_string_agg_snowflake_is_listagg(self):
+        self.assertEqual("LISTAGG(a, ',')",
+                         _compile_as(sqlalchemy.func.string_agg(sqlalchemy.column('a'), ','), 'snowflake'))
+
+    def test_array_to_string_databricks_is_array_join(self):
+        self.assertEqual("array_join(a, '-')",
+                         _compile_as(sqlalchemy.func.array_to_string(sqlalchemy.column('a'), '-'), 'databricks'))
+
+    @unittest.skipUnless(importlib.util.find_spec('duckdb'), 'duckdb not installed')
+    def test_regexp_substr_duckdb_executes_and_is_null_on_no_match(self):
+        import duckdb
+        con = duckdb.connect()
+        for text, expected in (('ab123', '123'), ('abc', None)):
+            sql = _compile_as(sqlalchemy.func.regexp_substr(sqlalchemy.literal(text), '[0-9]+'), 'duckdb')
+            self.assertEqual(expected, con.execute(f'select {sql}').fetchone()[0])

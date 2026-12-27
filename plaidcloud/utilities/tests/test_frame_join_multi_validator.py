@@ -671,6 +671,30 @@ class TestRound12HavingAndSourceWhereGaps(unittest.TestCase):
         cfg['sources'][0]['source_where'] = 'customer_id > 0'
         validate_frame_join_multi_config(cfg)
 
+    def _where_problems(self, where):
+        problems = getattr(fjmv, 'source_where_column_problems', None)
+        self.assertIsNotNone(problems, 'source_where_column_problems does not exist')
+        cfg = self._base()
+        cfg['sources'][0]['source_where'] = where
+        return problems(cfg)
+
+    def test_source_where_get_column_not_in_source_columns_flagged(self):
+        for where in ('get_column(table, "GL Support") == 1', "get_column(table1, 'GL Support') == 1",
+                      'table1.gl_support == 1', 'table.gl_support == 1'):
+            with self.subTest(where=where):
+                self.assertEqual(1, len(self._where_problems(where)))
+
+    def test_source_where_columns_that_are_source_columns_are_not_flagged(self):
+        self.assertEqual([], self._where_problems("get_column(table, 'customer_id') > 0 and table1.customer_id > 0"))
+
+    def test_source_where_text_inside_a_quoted_literal_is_not_flagged(self):
+        self.assertEqual([], self._where_problems("customer_id == 'table1.foo' or note == 'get_column(table, \"a\")'"))
+
+    def test_a_stored_dead_source_where_still_validates_so_restore_and_clone_keep_working(self):
+        cfg = self._base()
+        cfg['sources'][0]['source_where'] = 'get_column(table, "GL Support") == 1'
+        validate_frame_join_multi_config(cfg)
+
     def test_whitespace_only_source_where_treated_as_absent(self):
         """Whitespace-only source_where is silently dropped (executor's `if where:` skips empty)."""
         cfg = self._base()

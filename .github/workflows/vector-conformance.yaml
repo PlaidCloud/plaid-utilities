@@ -1,0 +1,46 @@
+name: Vector distance conformance
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: &paths
+      - plaidcloud/utilities/tests/test_vector_distance_conformance.py
+      - plaidcloud/utilities/sqlalchemy_functions.py
+      - .github/workflows/vector-conformance.yaml
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+
+jobs:
+  starrocks:
+    name: StarRocks live conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.10"
+      - name: Install dependencies
+        run: uv pip install --system -e .[test]
+      - name: Start StarRocks
+        run: docker run -d --name starrocks -p 9030:9030 starrocks/allin1-ubuntu:4.1.3
+      - name: Wait for the frontend
+        run: |
+          for _ in $(seq 1 90); do
+            if (echo > /dev/tcp/127.0.0.1/9030) 2>/dev/null; then exit 0; fi
+            sleep 5
+          done
+          docker logs starrocks | tail -50
+          exit 1
+      - name: Run conformance
+        env:
+          PLAID_VECTOR_CONFORMANCE_DSN: starrocks://root@127.0.0.1:9030/information_schema
+          PLAID_VECTOR_CONFORMANCE_REQUIRED: '1'
+        run: pytest plaidcloud/utilities/tests/test_vector_distance_conformance.py --no-cov

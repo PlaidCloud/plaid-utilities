@@ -29,15 +29,10 @@ connection suffices. paul-dev's `sc30350-vector-gate` project additionally holds
 sc-30350 fixtures (`vec_roundtrip`, `vec_long`, `vec_perf_768`, `vec_perf_1536`) if a
 data-bound or latency re-run is ever wanted.
 
-Owner and cadence are recorded in the story (sc-30364). Be clear about what the version
-guard below is and is not: NOTHING here schedules itself. This repo's CI does not set
-PLAID_VECTOR_CONFORMANCE_DSN and has no `schedule:`/`cron:` workflow. The guard's code
-path does run in CI, against the hardcoded version strings the harness tests pass it; what
-it can never do unprompted is read a REAL engine's version, because only the live class
-does that and only a person starts the live class. The guard annotates a run; it cannot
-trigger one. The cadence is therefore manual and depends
-on its named owner -- if that is ever to change it needs a scheduled workflow carrying the
-DSN as a secret, which is the change that would make the guard load-bearing.
+`.github/workflows/vector-conformance.yaml` runs this module weekly, and on any change to
+it or to sqlalchemy_functions.py, against a throwaway StarRocks container. That workflow sets
+PLAID_VECTOR_CONFORMANCE_REQUIRED=1, so a missing DSN FAILS the StarRocks live class instead
+of skipping it. The Snowflake and Databricks live classes have no baseline and keep skipping.
 """
 import math
 import os
@@ -48,8 +43,28 @@ import sqlalchemy
 
 from plaidcloud.utilities import sqlalchemy_functions as sf
 
-#: The DSN of a StarRocks warehouse to run the live tier against. Absent -> skip.
+#: The DSN of a StarRocks warehouse to run the live tier against. Absent -> skip, unless REQUIRED is set.
 VECTOR_CONFORMANCE_DSN_ENV = 'PLAID_VECTOR_CONFORMANCE_DSN'
+
+#: Set by the scheduled workflow: a missing DSN is then a failure, not a skip.
+VECTOR_CONFORMANCE_REQUIRED_ENV = 'PLAID_VECTOR_CONFORMANCE_REQUIRED'
+
+
+def _live_gate(env_name):
+    """Class decorator: run when `env_name` is set; otherwise skip, or fail when the REQUIRED env is set."""
+    def decorate(cls):
+        if os.environ.get(env_name):
+            return cls
+        reason = f'live conformance requires {env_name}'
+        if not os.environ.get(VECTOR_CONFORMANCE_REQUIRED_ENV):
+            return unittest.skip(reason)(cls)
+
+        @classmethod
+        def setUpClass(klass):
+            raise AssertionError(f'{reason}, and {VECTOR_CONFORMANCE_REQUIRED_ENV} is set')
+        cls.setUpClass = setUpClass
+        return cls
+    return decorate
 
 #: The engine version these expected values were verified against (sc-30364, live).
 #: A different release is reported as a failure, not tolerated: StarRocks changed
@@ -419,9 +434,7 @@ class TestConformanceHarness(unittest.TestCase):
             reference_distance('inner_product', [1.0], [2.0])
 
 
-@unittest.skipUnless(
-    os.environ.get(VECTOR_CONFORMANCE_DSN_ENV),
-    f'live StarRocks conformance requires {VECTOR_CONFORMANCE_DSN_ENV}')
+@_live_gate(VECTOR_CONFORMANCE_DSN_ENV)
 class TestStarrocksVectorDistanceLive(unittest.TestCase):  # pragma: no cover - requires a warehouse
     def test_every_case_matches_an_independently_computed_distance(self):
         engine = sqlalchemy.create_engine(os.environ[VECTOR_CONFORMANCE_DSN_ENV])
@@ -629,3 +642,43 @@ class TestDatabricksVectorDistanceLive(unittest.TestCase):  # pragma: no cover -
                     f'{key}: expected {expected!r}, got {actual!r} '
                     f'(difference {abs(float(actual) - expected)!r} exceeds {tolerance!r})')
         self.assertEqual([], failures, '\n'.join(failures))
+
+
+class TestLiveGate(unittest.TestCase):
+    """The StarRocks live class fails, not skips, when the schedule says a DSN is required."""
+    DSN = 'PLAID_FAKE_DSN_FOR_GATE_TEST'
+
+    def _gate(self):
+        gate = globals().get('_live_gate')
+        self.assertIsNotNone(gate, '_live_gate(env_name) does not exist: the live class gate is a bare skipUnless')
+        return gate
+
+    def _run_gated(self, env):
+        from unittest import mock
+
+        class Live(unittest.TestCase):
+            def test_live(self):
+                pass
+
+        with mock.patch.dict(os.environ, env):
+            for k in (self.DSN, 'PLAID_VECTOR_CONFORMANCE_REQUIRED'):
+                if k not in env:
+                    os.environ.pop(k, None)
+            cls = self._gate()(self.DSN)(Live)
+            result = unittest.TestResult()
+            unittest.defaultTestLoader.loadTestsFromTestCase(cls).run(result)
+        return result
+
+    def test_a_missing_dsn_fails_when_conformance_is_required(self):
+        result = self._run_gated({'PLAID_VECTOR_CONFORMANCE_REQUIRED': '1'})
+        self.assertEqual(1, len(result.errors) + len(result.failures))
+        self.assertEqual([], result.skipped)
+
+    def test_a_missing_dsn_skips_when_conformance_is_not_required(self):
+        result = self._run_gated({})
+        self.assertEqual(1, len(result.skipped))
+
+    def test_a_present_dsn_runs_the_class(self):
+        result = self._run_gated({self.DSN: 'x'})
+        self.assertEqual(1, result.testsRun)
+        self.assertEqual([], result.skipped + result.errors + result.failures)

@@ -1507,6 +1507,7 @@ def assert_aggregate_projection_is_groupable(
     tables: list[sqlalchemy.Table], target_columns: list[dict], source_columns: list[list[dict]],
     grouping_columns: list[sqlalchemy.ColumnElement], table_numbering_start: int = 1,
     tables_by_alias: dict | None = None, use_row_number_for_serial: bool = True,
+    select_clauses: dict | None = None,
 ) -> None:
     """Refuse an aggregate config that projects a bare source column which is neither grouped
     nor aggregated.
@@ -1522,11 +1523,13 @@ def assert_aggregate_projection_is_groupable(
 
     Deliberately narrow, so that no config which is valid today is refused:
 
-    * Only the plain `source` path is checked. An `expression` is the user's own SQL and
-      routinely supplies its own aggregate — `agg: 'dont_group'` plus an aggregating
-      expression is the documented way to write one (the Alteryx Summarize/WeightedAvg
-      conversions are built that way) — and deciding whether an arbitrary expression
-      aggregates would mean guessing at function names, including UDAFs we do not know.
+    * An `expression` is the user's own SQL and routinely supplies its own aggregate —
+      `agg: 'dont_group'` plus an aggregating expression is the documented way to write one
+      (the Alteryx Summarize/WeightedAvg conversions are built that way) — and deciding whether
+      an arbitrary expression aggregates would mean guessing at function names, including UDAFs
+      we do not know. So a passthrough-agg expression is refused only when its built clause holds
+      no function, window or subquery at all and still reads a column the GROUP BY lacks
+      (`cast(table1.note, text)`); `select_clauses` maps `id(target_column)` to that clause.
     * A source column the GROUP BY already references is fine, whether it got there as a
       grouping column of its own (`SELECT region, region AS region_copy ... GROUP BY region`
       is legal) or inside a grouping expression.
@@ -1554,7 +1557,26 @@ def assert_aggregate_projection_is_groupable(
     grouped_keys = _columns_in(grouping_columns)
 
     for tc in target_columns:
-        if has_constant(tc) or tc.get('expression') or not tc.get('source'):
+        if has_constant(tc):
+            continue
+        if tc.get('expression'):
+            clause = (select_clauses or {}).get(id(tc))
+            if (
+                clause is not None and is_passthrough_agg(tc.get('agg'))
+                and not any(
+                    isinstance(e, (sqlalchemy.sql.functions.FunctionElement, sqlalchemy.sql.elements.Over,
+                                   sqlalchemy.sql.selectable.SelectBase))
+                    for e in visitors.iterate(clause)
+                )
+                and _columns_in([clause]) - grouped_keys
+            ):
+                raise SQLExpressionError(
+                    f"Column '{tc.get('target')}' (an expression) is neither grouped nor aggregated, "
+                    'but this step aggregates. Its aggregation is currently '
+                    f"{tc.get('agg') or 'unset'}. {_remedy_for(tc.get('dtype'))}"
+                )
+            continue
+        if not tc.get('source'):
             continue
         if not is_passthrough_agg(tc.get('agg')):
             continue
@@ -1670,6 +1692,10 @@ def get_select_query(
         # TODO: figure out how to do this for more than one table
         select_query = sqlalchemy.select(sqlalchemy.func.count()).select_from(tables[0])
     else:
+        selected_columns = [
+            tc for tc in target_columns
+            if (use_row_number_for_serial or tc['dtype'] not in ('serial', 'bigserial'))
+        ]
         column_select = [
             get_from_clause(
                 tables,
@@ -1685,8 +1711,7 @@ def get_select_query(
                 trim_zeroes=trim_zeroes,
                 tables_by_alias=tables_by_alias,
             )
-            for tc in target_columns
-            if (use_row_number_for_serial or tc['dtype'] not in ('serial', 'bigserial'))
+            for tc in selected_columns
         ]
 
         select_query = sqlalchemy.select(*column_select)
@@ -1734,6 +1759,7 @@ def get_select_query(
                 table_numbering_start=table_numbering_start,
                 tables_by_alias=tables_by_alias,
                 use_row_number_for_serial=use_row_number_for_serial,
+                select_clauses={id(tc): clause for tc, clause in zip(selected_columns, column_select)},
             )
         # ROLLUP()/CUBE()/GROUPING SETS() with an empty argument list is a SQL syntax
         # error ('syntax error at or near ")"' — the empty grouping set is spelled

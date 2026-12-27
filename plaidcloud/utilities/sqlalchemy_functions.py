@@ -2484,6 +2484,21 @@ def compile_array_tail(element, compiler, **kw):
     rendered = ', '.join(compiler.process(c, **kw) for c in element.clauses)
     return f'slice({rendered})'
 
+@compiles(array_tail, 'snowflake')
+def compile_array_tail_snowflake(element, compiler, **kw):
+    array, offset = (compiler.process(c, **kw) for c in element.clauses)
+    return f'ARRAY_SLICE({array}, {offset} - 1, ARRAY_SIZE({array}))'
+
+@compiles(array_tail, 'databricks')
+def compile_array_tail_databricks(element, compiler, **kw):
+    array, offset = (compiler.process(c, **kw) for c in element.clauses)
+    return f'slice({array}, {offset}, size({array}))'
+
+@compiles(array_tail, 'duckdb')
+def compile_array_tail_duckdb(element, compiler, **kw):
+    array, offset = (compiler.process(c, **kw) for c in element.clauses)
+    return f'list_slice({array}, {offset}, -1)'
+
 @compiles(array_tail, 'starrocks')
 def compile_array_tail_starrocks(element, compiler, **kw):
     rendered = ', '.join(compiler.process(c, **kw) for c in element.clauses)
@@ -2504,6 +2519,14 @@ def compile_string_agg_starrocks(element, compiler, **kw):
     if separator:
         rendered += f' SEPARATOR {compiler.process(separator[0], **kw)}'
     return f'group_concat({rendered})'
+
+
+@compiles(string_agg, 'snowflake')
+def compile_string_agg_snowflake(element, compiler, **kw):
+    # Snowflake has no string_agg; LISTAGG(value, delimiter) is the same aggregate, and
+    # keeps WITHIN GROUP when the caller orders it.
+    rendered = ', '.join(compiler.process(c, **kw) for c in element.clauses)
+    return f'LISTAGG({rendered})'
 
 
 @compiles(WithinGroup, 'starrocks')
@@ -2795,6 +2818,11 @@ class array_to_string(GenericFunction):
     name = 'array_to_string'
     inherit_cache = True
 
+@compiles(array_to_string, 'databricks')
+def compile_array_to_string_databricks(element, compiler, **kw):
+    rendered = ', '.join(compiler.process(c, **kw) for c in element.clauses)
+    return f'array_join({rendered})'
+
 @compiles(array_to_string, 'starrocks')
 def compile_array_to_string_starrocks(element, compiler, **kw):
     rendered = ', '.join(compiler.process(c, **kw) for c in element.clauses)
@@ -2895,6 +2923,12 @@ def compile_regexp_instr_starrocks(element, compiler, **kw):
 class regexp_substr(GenericFunction):
     name = 'regexp_substr'
     inherit_cache = False  # as regexp_instr
+
+@compiles(regexp_substr, 'duckdb')
+def compile_regexp_substr_duckdb(element, compiler, **kw):
+    # DuckDB's regexp_extract returns '' on no match where regexp_substr is NULL (as StarRocks, sc-30414).
+    clauses = list(element.clauses)
+    return f'nullif(regexp_extract({compiler.process(clauses[0], **kw)}, {compiler.process(clauses[1], **kw)}), \'\')'
 
 @compiles(regexp_substr, 'starrocks')
 def compile_regexp_substr_starrocks(element, compiler, **kw):
