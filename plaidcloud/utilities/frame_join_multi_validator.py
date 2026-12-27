@@ -711,8 +711,6 @@ def _validate_between_bound(bound, aliases_set, alias_to_dtypes, field, aliases_
     _err('between_bound_invalid', field)
 
 
-
-
 def source_where_column_problems(config: dict) -> list[str]:
     """One message per source_where column that is not one of its source's source_columns.
 
@@ -735,11 +733,11 @@ def source_where_column_problems(config: dict) -> list[str]:
         for node in ast.walk(tree):
             col = None
             if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-                    and re.fullmatch(r'table\d*', node.value.id)):
+                    and (node.value.id == 'table' or _POSITIONAL_TABLE_RE.fullmatch(node.value.id))):
                 col = node.attr
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'get_column'
                     and len(node.args) == 2 and isinstance(node.args[0], ast.Name)
-                    and re.fullmatch(r'table\d*', node.args[0].id)
+                    and (node.args[0].id == 'table' or _POSITIONAL_TABLE_RE.fullmatch(node.args[0].id))
                     and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
                 col = node.args[1].value
             if col is not None and col not in have:

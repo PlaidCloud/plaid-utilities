@@ -13,6 +13,9 @@ on:
     paths: *paths
 permissions:
   contents: read
+concurrency:
+  group: vector-conformance-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   starrocks:

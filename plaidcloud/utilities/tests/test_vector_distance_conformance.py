@@ -29,8 +29,8 @@ connection suffices. paul-dev's `sc30350-vector-gate` project additionally holds
 sc-30350 fixtures (`vec_roundtrip`, `vec_long`, `vec_perf_768`, `vec_perf_1536`) if a
 data-bound or latency re-run is ever wanted.
 
-`.github/workflows/vector-conformance.yaml` runs this module weekly, and on any change to
-it or to sqlalchemy_functions.py, against a throwaway StarRocks container. That workflow sets
+`.github/workflows/vector-conformance.yaml` runs this module weekly, on dispatch, and on any change to
+it, to sqlalchemy_functions.py or to the workflow itself, against a throwaway StarRocks container. That workflow sets
 PLAID_VECTOR_CONFORMANCE_REQUIRED=1, so a missing DSN FAILS the StarRocks live class instead
 of skipping it. The Snowflake and Databricks live classes have no baseline and keep skipping.
 """
@@ -46,7 +46,7 @@ from plaidcloud.utilities import sqlalchemy_functions as sf
 #: The DSN of a StarRocks warehouse to run the live tier against. Absent -> skip, unless REQUIRED is set.
 VECTOR_CONFORMANCE_DSN_ENV = 'PLAID_VECTOR_CONFORMANCE_DSN'
 
-#: Set by the scheduled workflow: a missing DSN is then a failure, not a skip.
+#: Set by the vector-conformance workflow on every trigger: a missing DSN is then a failure, not a skip.
 VECTOR_CONFORMANCE_REQUIRED_ENV = 'PLAID_VECTOR_CONFORMANCE_REQUIRED'
 
 
@@ -645,7 +645,7 @@ class TestDatabricksVectorDistanceLive(unittest.TestCase):  # pragma: no cover -
 
 
 class TestLiveGate(unittest.TestCase):
-    """The StarRocks live class fails, not skips, when the schedule says a DSN is required."""
+    """The StarRocks live class fails, not skips, when REQUIRED is set and the DSN is missing."""
     DSN = 'PLAID_FAKE_DSN_FOR_GATE_TEST'
 
     def _gate(self):

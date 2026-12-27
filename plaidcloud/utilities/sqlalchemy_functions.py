@@ -2926,7 +2926,7 @@ class regexp_substr(GenericFunction):
 
 @compiles(regexp_substr, 'duckdb')
 def compile_regexp_substr_duckdb(element, compiler, **kw):
-    # DuckDB's regexp_extract returns '' on no match where regexp_substr is NULL (as StarRocks, sc-30414).
+    # DuckDB's regexp_extract returns '' on no match where regexp_substr is NULL (as the StarRocks variant above).
     clauses = list(element.clauses)
     return f'nullif(regexp_extract({compiler.process(clauses[0], **kw)}, {compiler.process(clauses[1], **kw)}), \'\')'
 

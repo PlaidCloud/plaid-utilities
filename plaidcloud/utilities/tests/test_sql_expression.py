@@ -3331,6 +3331,12 @@ class TestAggregateProjectionRefusal(TestSQLExpression):
             {'target': 'region_copy', 'dtype': 'text', 'agg': 'dont_group', 'expression': 'table1.region'},
         )
 
+    def test_dont_group_expression_with_a_function_still_renders(self):
+        self.render(
+            self.grouped_region,
+            {'target': 'note_lower', 'dtype': 'text', 'agg': 'dont_group', 'expression': 'func.lower(table1.note)'},
+        )
+
     def test_dont_group_on_an_already_grouped_source_column_still_renders(self):
         """`SELECT region, region AS region_copy ... GROUP BY region` is legal SQL."""
         self.assertEqual(
