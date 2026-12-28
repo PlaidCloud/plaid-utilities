@@ -5,6 +5,7 @@ OFFSET and GROUP BY travel in the SQL text and the server applies the caller's r
 Inside a Panel app a bare ``PlaidConnection()`` already authenticates as the opening user, so no
 token handling happens here.
 """
+import copy
 import logging
 import os
 from collections.abc import Iterable, Set
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 import sqlalchemy
+from sqlalchemy.sql import quoted_name
 
 from plaidcloud.utilities.data_helpers import text_as_object
 
@@ -44,10 +46,20 @@ def table(name: str, project: str | None = None, conn: 'Connection | None' = Non
 class Table:
     """Immutable: ``filter`` returns a new handle."""
 
-    def __init__(self, conn, sa_table, conditions=()):
+    def __init__(self, conn: 'Connection', sa_table: sqlalchemy.Table) -> None:
         self._conn = conn
         self._table = sa_table
-        self._conditions = tuple(conditions)
+        self._conditions: tuple = ()
+        # The SQLAlchemy StarRocks dialect quotes only MySQL's reserved words, and StarRocks reserves more
+        # (an unquoted `deferred` is error 1064). Elsewhere quoting is left to the dialect: forcing it would
+        # make Snowflake match stored names case-sensitively.
+        self._quote_all = conn.dialect.name == 'starrocks'
+        if self._quote_all:
+            self._table = sqlalchemy.table(
+                quoted_name(sa_table.name, True),
+                *(sqlalchemy.column(quoted_name(c.name, True), c.type) for c in sa_table.c),
+                schema=quoted_name(sa_table.schema, True) if sa_table.schema else None,
+            )
 
     def _col(self, name):
         try:
@@ -55,7 +67,7 @@ class Table:
         except KeyError:
             raise ValueError(f'Table {self._table.name!r} has no column {name!r}') from None
 
-    def filter(self, **values):
+    def filter(self, **values: object) -> 'Table':
         """Equality per column; a list/tuple/set matches any member. ``None``, ``''`` and empty
         collections mean "no filter", so a blank FilterBar widget does not narrow the data."""
         conditions = list(self._conditions)
@@ -64,7 +76,9 @@ class Table:
             if value is None or value == '' or (isinstance(value, (list, tuple, Set)) and not value):
                 continue
             conditions.append(col.in_(list(value)) if isinstance(value, (list, tuple, Set)) else col == value)
-        return Table(self._conn, self._table, conditions)
+        narrowed = copy.copy(self)
+        narrowed._conditions = tuple(conditions)
+        return narrowed
 
     def _select(self, *entities):
         stmt = sqlalchemy.select(*entities)
@@ -106,6 +120,6 @@ class Table:
             if fn not in _AGGREGATES:
                 raise ValueError(f'Unknown aggregate {fn!r}; use one of {sorted(_AGGREGATES)}')
         groups = [self._col(name) for name in by]
-        measures = [_AGGREGATES[fn](self._col(col)).label(label) for label, (col, fn) in aggs.items()]
+        measures = [_AGGREGATES[fn](self._col(col)).label(quoted_name(label, True) if self._quote_all else label) for label, (col, fn) in aggs.items()]
         stmt = self._select(*groups, *measures).group_by(*groups).order_by(*groups).limit(limit)
         return text_as_object(pd.DataFrame(self._conn.execute(stmt)))

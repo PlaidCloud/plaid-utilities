@@ -176,6 +176,60 @@ class TestInputs(unittest.TestCase):
         self.assertIn('ORDER BY t.amount, t.region, t.id', sql(conn))
 
 
+class TestReservedWordColumns(unittest.TestCase):
+    """StarRocks reserves words the SQLAlchemy dialect does not know; other engines keep the dialect's quoting."""
+    NAMES = ['deferred', 'order', 'group', 'rank', 'range']
+
+    def table(self, dialect_name, schema=None, names=NAMES):
+        from sqlalchemy.dialects import registry
+        self.dialect = registry.load(dialect_name)(paramstyle='pyformat')
+        sa = sqlalchemy.Table('t', sqlalchemy.MetaData(), *(sqlalchemy.Column(n, sqlalchemy.Integer) for n in names), schema=schema)
+        self.conn = MagicMock()
+        self.conn.dialect = self.dialect
+        self.conn.execute.return_value = [{'n': 1}]
+        return panel_data.Table(self.conn, sa)
+
+    def compiled(self):
+        return str(self.conn.execute.call_args.args[0].compile(dialect=self.dialect))
+
+    def assertAllQuoted(self, s):
+        for name in self.NAMES:
+            self.assertNotRegex(s, rf'(?<![`(\w]){name}(?![`\w])', name)
+
+    def test_starrocks_page_quotes_selected_filtered_and_ordered_columns(self):
+        self.table('starrocks').filter(**{n: 1 for n in self.NAMES}).page(sort=['-deferred', 'group'])
+        self.assertAllQuoted(self.compiled())
+
+    def test_starrocks_count_quotes_filtered_columns(self):
+        self.table('starrocks').filter(deferred=1, order=2).count()
+        self.assertAllQuoted(self.compiled())
+
+    def test_starrocks_aggregate_quotes_grouped_ordered_measure_columns_and_labels(self):
+        self.table('starrocks').aggregate(by=['deferred', 'order'], deferred=('range', 'sum'), rank=('deferred', 'max'))
+        s = self.compiled()
+        self.assertAllQuoted(s)
+        self.assertIn('AS `deferred`', s)
+
+    def test_starrocks_quotes_the_schema_and_table(self):
+        self.table('starrocks', schema='anlz_abc').count()
+        self.assertIn('FROM `anlz_abc`.`t`', self.compiled())
+
+    def test_filter_after_the_rebuild_selects_from_one_table(self):
+        t = self.table('starrocks').filter(deferred=1)
+        t.count()
+        self.assertEqual(self.compiled().count('FROM'), 1)
+        self.assertNotIn(',', self.compiled().split('FROM')[1].split('WHERE')[0])
+
+    def test_other_engines_keep_the_dialects_own_quoting(self):
+        for name in ('postgresql', 'snowflake', 'databend'):
+            with self.subTest(name):
+                t = self.table(name, schema='anlz_abc', names=['amount', 'Region'])
+                t.filter(amount=1).page(sort=['Region'])
+                s = self.compiled()
+                self.assertIn('SELECT anlz_abc.t.amount, anlz_abc.t."Region"', s)
+                self.assertIn('WHERE anlz_abc.t.amount = ', s)
+
+
 class TestOnRealSql(unittest.TestCase):
     """Compile through a real query.Connection and execute on sqlite, so the SQL is proven, not just shaped."""
 
