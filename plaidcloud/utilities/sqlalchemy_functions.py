@@ -417,9 +417,9 @@ class import_col(GenericFunction):
 def compile_import_col(element, compiler, **kw):
     col, dtype, date_format, trailing_negs = list(element.clauses)
     if typed_staging.get():
-        if dtype.value == 'interval':
-            # Interval has no Arrow mapping, so the Parquet converter stages
-            # it as TEXT (parquet_conversion.stages_as_text) — the projection
+        if dtype.value in ('interval', 'json'):
+            # Neither has an Arrow mapping, so the Parquet converter stages
+            # both as TEXT (parquet_conversion.stages_as_text) — the projection
             # must keep the old else-branch cast (col::interval /
             # to_interval), the verified old text-staging shape. A bare
             # passthrough would rely on the engine implicitly casting string
@@ -489,6 +489,9 @@ def compile_import_cast(element, compiler, **kw):
             # Plain SQL round: func.round is safe_round, which drops **kw (literal_binds).
             return f'round({number})'
         return number
+    elif dtype == 'json' and compiler.dialect.name == 'databricks':
+        # CAST(text AS VARIANT) stores the text itself, as a string.
+        return compiler.process(func.try_parse_json(col), **kw)
     else:
         #if dtype == 'text':
         return compiler.process(col, **kw)
@@ -610,6 +613,13 @@ def compile_import_cast_starrocks(element, compiler, **kw):
     matches none of these (``30 hours``) is NULL here by design; this library has no
     SQL-side way to refuse it, so refusing it before the load is the caller's job (a
     probe in plaid that casts to the target type is planned, none exists yet).
+
+    Text for a JSON column is parsed here, because CAST(text AS VARIANT) stores the text
+    itself, as a string. Text that isn't JSON is NULL. PARSE_JSON alone is right only for
+    text that opens as an object, an array or a string: it reads any other text, 123 and
+    true included, as a string. That text is parsed as the one member of an array, which
+    keeps its type and is no array of one member when the text isn't JSON. An object or a
+    long string can't go that way, as CONCAT returns NULL for more than 1048576 bytes.
     """
     col, dtype, date_format, trailing_negs = list(element.clauses)
     dtype = dtype.value
@@ -689,6 +699,16 @@ def compile_import_cast_starrocks(element, compiler, **kw):
                 else_=expr
             )
         return compiler.process(func.cast(expr, Numeric(18, 4) if dtype == 'currency' else Numeric(38, 10)), **kw)
+    elif dtype == 'json':
+        as_array = func.parse_json(func.concat('[', col, ']'))
+        return compiler.process(
+            sqlalchemy.case(
+                (func.regexp(col, r'^\s*[\[{"]') == 1, func.parse_json(col)),
+                (func.json_length(as_array) == 1, func.json_query(as_array, '$[0]')),
+                else_=None,
+            ),
+            **kw
+        )
     else:
         #if dtype == 'text':
         return compiler.process(col, **kw)
@@ -716,6 +736,9 @@ def compile_import_cast_snowflake(element, compiler, **kw):
         # TO_BOOLEAN natively accepts true/t/yes/y/on/1 and false/f/no/n/off/0,
         # case-insensitive — a superset of the databend variant's t/1/f/0 mapping.
         return compiler.process(func.to_boolean(func.cast(col, sqlalchemy.String)), **kw)
+    elif dtype == 'json':
+        # CAST(text AS VARIANT) stores the text itself, as a string.
+        return compiler.process(func.try_parse_json(col), **kw)
     elif dtype in ['integer', 'bigint', 'smallint', 'numeric', 'currency']:
         expr = func.regexp_replace(col, r'\s*', '')
         if trailing_negs:

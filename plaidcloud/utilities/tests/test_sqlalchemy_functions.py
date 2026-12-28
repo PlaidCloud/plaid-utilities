@@ -1,6 +1,8 @@
 # coding=utf-8
 import asyncio
+import contextlib
 import importlib.util
+import json
 import os
 import pickle
 import re
@@ -167,6 +169,65 @@ class TestStarrocksIntervalImport(StarrocksTest):
             with self.subTest(text=text):
                 row = db.execute(f'SELECT {sql}', {**params, 'import_col_1': text}).fetchone()
                 self.assertEqual(expected, row[0])
+
+
+def _starrocks_parse_json(text):
+    """StarRocks' PARSE_JSON, a JSON value held as its JSON text: text that opens as an object, an array or a string and
+    isn't JSON is NULL, and any other text is a string, a number or true included."""
+    if text is None:
+        return None
+    if text.lstrip()[:1] not in tuple('{["'):
+        return json.dumps(text)
+    try:
+        return json.dumps(json.loads(text))
+    except ValueError:
+        return None
+
+
+class TestStarrocksJsonImport(StarrocksTest):
+    """A JSON column's staged text, run on sqlite with StarRocks' functions stood in for."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        self.db.create_function(
+            'regexp', 2, lambda text, pattern: None if text is None else int(re.search(pattern, text) is not None))
+        self.db.create_function(
+            'regexp_replace', 3, lambda text, pattern, repl: None if text is None else re.sub(pattern, repl, text))
+        self.db.create_function(
+            'concat', -1, lambda *parts: None if None in parts or len(''.join(parts)) > 1048576 else ''.join(parts))
+        self.db.create_function('parse_json', 1, _starrocks_parse_json)
+        self.db.create_function('json_length', 1, lambda value: None if value is None else len(json.loads(value)))
+        self.db.create_function('json_query', 2, lambda value, path: json.dumps(json.loads(value)[int(path[2:-1])]))
+
+    def _landed(self, text):
+        """What `text` lands as from the text staging and from the typed one, None for NULL."""
+        landed = []
+        for staging in (contextlib.nullcontext, sf.typed_staging_compilation):
+            with staging():
+                compiled = sf.import_col('Column1', 'json', '', False).compile(
+                    dialect=self.eng.dialect, compile_kwargs={'render_postcompile': True})
+            sql = re.sub(r'%\((\w+)\)s', r':\1', str(compiled))
+            landed += self.db.execute(f'SELECT {sql}', {**compiled.params, 'import_col_1': text}).fetchone()
+        return [value if value is None else json.loads(value) for value in landed]
+
+    def test_json_text_lands_as_the_value_it_spells(self):
+        for text in ('{"a": 1}', ' {"a": [1, null]}\n', '[1, "b"]', '[]', '123', ' -1.5 ', '1e3', 'true', 'false', '"text"',
+                     '"1,2"'):
+            with self.subTest(text=text):
+                self.assertEqual([json.loads(text)] * 2, self._landed(text))
+
+    def test_text_that_is_not_json_lands_null(self):
+        for text in ('abc', '1,2', '"a","b"', '1],[2', '{"a":1', "{'a': 1}", '[1,2', 'True', '01', '', '  ', None):
+            with self.subTest(text=text):
+                self.assertEqual([None] * 2, self._landed(text))
+
+    def test_a_document_longer_than_concat_returns_lands_whole(self):
+        long_text = 'z' * 1048576
+        for document in ({'a': long_text}, [long_text], long_text):
+            with self.subTest(type=type(document)):
+                self.assertEqual([document] * 2, self._landed('\n' + json.dumps(document)))
 
 
 class TestImportColDatabend(DatabendTest):
@@ -633,8 +694,8 @@ class TestTypedStagingImportCol(unittest.TestCase):
 
     def test_flag_on_compiles_to_bare_column(self):
         # The converter already parsed/typed/coerced the value, so every dtype
-        # passes through — except interval, which stages as TEXT and keeps its
-        # projection cast (see test_flag_on_interval_keeps_projection_cast).
+        # passes through — except interval and json, which stage as TEXT and keep
+        # their projection cast (see test_flag_on_interval_keeps_projection_cast).
         for dialect, dtype in IMPORT_COL_SNAPSHOTS:
             if dtype == 'interval':
                 continue
@@ -665,6 +726,18 @@ class TestTypedStagingImportCol(unittest.TestCase):
                             self._compile(dialect, 'interval')
                     else:
                         self.assertEqual(snapshot, self._compile(dialect, 'interval'))
+
+    def test_json_text_is_parsed_where_a_cast_would_store_it_as_a_string(self):
+        for dialect in ('databricks', 'snowflake'):
+            with self.subTest(dialect=dialect):
+                self.assertIn(' THEN NULL ELSE try_parse_json(', self._compile(dialect, 'json')[0])
+                with sf.typed_staging_compilation():
+                    self.assertTrue(self._compile(dialect, 'json')[0].startswith('try_parse_json('))
+
+    def test_json_text_is_left_to_a_cast_that_parses_it(self):
+        for dialect in ('greenplum', 'databend'):
+            with self.subTest(dialect=dialect), sf.typed_staging_compilation():
+                self.assertEqual(('%(import_col_1)s', {'import_col_1': 'Column1'}), self._compile(dialect, 'json'))
 
     def test_flag_off_snowflake_trailing_negatives_numeric(self):
         # Pins the one flag-off branch the (dialect, dtype) grid can't reach:
