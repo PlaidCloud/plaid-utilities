@@ -7,8 +7,13 @@
    Primarily used in UDFs
    """
 
+import base64
+import json
+import logging
 import os
 import shutil
+import threading
+import time
 
 import requests
 from plaidcloud.rpc.logger import Logger
@@ -28,6 +33,60 @@ __author__ = 'Pat Buxton'
 __maintainer__ = 'Pat Buxton <patrick.buxton@tartansolutions.com>'
 __copyright__ = '© Copyright 2020, Tartan Solutions, Inc'
 __license__ = 'Apache 2.0'
+
+LOGGER = logging.getLogger(__name__)
+
+#: Ask the hub for the next token this long before the current one expires.
+_TOKEN_REFRESH_MARGIN_SECONDS = 60
+#: The least time between two asks. The hub renews a token only once it has expired.
+_TOKEN_ASK_INTERVAL_SECONDS = 10
+
+
+def _token_expiry(token: str) -> float:
+    """The token's `exp`, unverified: it only decides when to ask for the next. 0 for anything that is not a JWT."""
+    try:
+        payload = token.split('.')[1]
+        return float(json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))['exp'])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return 0
+
+
+class JupyterHubToken:
+    """A `token_provider` for a JupyterHub notebook, called once per request.
+
+    The hub puts the user's access token in KEYCLOAK_ACCESS_TOKEN when it starts the server, and nothing updates it
+    there. The hub can renew it, so ask for the current one as this one runs out, at the `plaidcloud/token` route that
+    PlaidCloud's hub config adds. On a hub without that route, or an unreachable one, the last token stays in use, and
+    PlaidCloud refuses it once it has expired."""
+
+    def __init__(self) -> None:
+        self._token = os.environ.get('KEYCLOAK_ACCESS_TOKEN', 'NOT SET')
+        self._ask_after = 0.0
+        self._lock = threading.Lock()
+
+    def __call__(self) -> str:
+        with self._lock:
+            if (time.time() >= _token_expiry(self._token) - _TOKEN_REFRESH_MARGIN_SECONDS
+                    and time.monotonic() >= self._ask_after):
+                self._token = self._current_token() or self._token
+                self._ask_after = time.monotonic() + _TOKEN_ASK_INTERVAL_SECONDS
+            return self._token
+
+    @staticmethod
+    def _current_token() -> str | None:
+        try:
+            response = requests.get(
+                f"{os.environ['JUPYTERHUB_API_URL']}/plaidcloud/token",
+                headers={'Authorization': f"token {os.environ['JUPYTERHUB_API_TOKEN']}"},
+                timeout=10,
+            )
+            response.raise_for_status()
+            return response.json()['access_token']
+        except (requests.RequestException, KeyError) as exc:
+            LOGGER.warning('JupyterHub did not renew the PlaidCloud token (%s). If calls fail with a 401, sign in to '
+                           'JupyterHub again and restart your server.', type(exc).__name__)
+            return None
+
 
 def create_connection(*args, **kwargs):
     """
@@ -82,6 +141,8 @@ class PlaidConnection(Connect, Connection):
             os.environ['__PLAID_PROJECT_ID__'] = project_id
             os.environ['__PLAID_WORKFLOW_ID__'] = workflow_id
             os.environ['__PLAID_STEP_ID__'] = step_id
+            if os.environ.get('JUPYTERHUB_API_URL'):
+                rpc_config.setdefault('token_provider', JupyterHubToken())
         Connect.__init__(self, **rpc_config)
         Connection.__init__(self, rpc=self)
         self._logger = Logger(rpc=self)

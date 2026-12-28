@@ -3,11 +3,16 @@
 """PlaidConnection used to swallow every argument — it accepted *args/**kwargs and then
 called Connect.__init__(self) with none of them. These cover what it forwards."""
 
+import base64
+import json
+import time
 from unittest import mock
 
 import pytest
+import requests
 
-from plaidcloud.utilities.connect import PlaidConnection
+from plaidcloud.utilities import connect
+from plaidcloud.utilities.connect import JupyterHubToken, PlaidConnection
 
 
 @pytest.fixture
@@ -103,6 +108,7 @@ class TestPlaidConnectionForwarding:
     def test_jupyter_path_still_seeds_environment(self, captured_connect_kwargs, monkeypatch):
         monkeypatch.setenv('__PLAID_JUPYTER__', 'True')
         monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', 'kc-token')
+        monkeypatch.delenv('JUPYTERHUB_API_URL', raising=False)
         PlaidConnection(project_id='pid')
         import os
         assert os.environ['__PLAID_PROJECT_ID__'] == 'pid'
@@ -124,3 +130,74 @@ class TestPlaidConnectionForwarding:
         import os
         assert '__PLAID_PROJECT_ID__' not in os.environ
         assert captured_connect_kwargs['rpc_uri'] == 'https://t.plaid.cloud/json-rpc/'
+
+    def test_jupyterhub_connection_renews_its_token(self, captured_connect_kwargs, hub):
+        PlaidConnection(project_id='pid')
+        assert isinstance(captured_connect_kwargs['token_provider'], JupyterHubToken)
+
+    def test_a_callers_own_provider_wins_on_jupyterhub(self, captured_connect_kwargs, hub):
+        def provider():
+            return 'mine'
+
+        PlaidConnection(project_id='pid', token_provider=provider)
+        assert captured_connect_kwargs['token_provider'] is provider
+
+
+def _jwt(expires_in):
+    payload = base64.urlsafe_b64encode(json.dumps({'exp': time.time() + expires_in}).encode()).decode().rstrip('=')
+    return f'header.{payload}.signature'
+
+
+@pytest.fixture
+def hub(monkeypatch):
+    """A notebook server's environment, its token expired, and the hub's answer to it."""
+    monkeypatch.setenv('__PLAID_JUPYTER__', 'True')
+    monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', _jwt(-10))
+    monkeypatch.setenv('JUPYTERHUB_API_URL', 'http://hub:8081/hub/api')
+    monkeypatch.setenv('JUPYTERHUB_API_TOKEN', 'server-token')
+    for name in ('__PLAID_RPC_AUTH_TOKEN__', '__PLAID_PROJECT_ID__', '__PLAID_WORKFLOW_ID__', '__PLAID_STEP_ID__'):
+        monkeypatch.setenv(name, '')  # PlaidConnection sets these; have monkeypatch restore them
+    get = mock.MagicMock()
+    monkeypatch.setattr(connect.requests, 'get', get)
+    return get
+
+
+class TestJupyterHubToken:
+
+    def test_an_expired_token_is_replaced_by_the_hubs(self, hub):
+        fresh = _jwt(300)
+        hub.return_value.json.return_value = {'access_token': fresh}
+        provider = JupyterHubToken()
+        assert [provider(), provider()] == [fresh, fresh]
+        hub.assert_called_once()
+        assert hub.call_args.args == ('http://hub:8081/hub/api/plaidcloud/token',)
+        assert hub.call_args.kwargs['headers'] == {'Authorization': 'token server-token'}
+
+    def test_a_token_with_time_left_is_used_without_asking(self, hub, monkeypatch):
+        token = _jwt(300)
+        monkeypatch.setenv('KEYCLOAK_ACCESS_TOKEN', token)
+        assert JupyterHubToken()() == token
+        hub.assert_not_called()
+
+    def test_a_hub_without_the_route_leaves_the_old_one_and_says_so(self, hub):
+        hub.return_value.raise_for_status.side_effect = requests.HTTPError('404')
+        provider = JupyterHubToken()
+        with mock.patch.object(connect, 'LOGGER') as logger:
+            assert provider() == provider() == connect.os.environ['KEYCLOAK_ACCESS_TOKEN']
+        hub.assert_called_once()  # not again on every request
+        assert 'restart your server' in logger.warning.call_args.args[0]
+
+    def test_a_hub_that_holds_no_token_leaves_the_old_one(self, hub):
+        hub.return_value.json.return_value = {'access_token': None}
+        assert JupyterHubToken()() == connect.os.environ['KEYCLOAK_ACCESS_TOKEN']
+
+    def test_an_unreachable_hub_is_asked_again_later(self, hub, monkeypatch):
+        monkeypatch.setattr(connect, '_TOKEN_ASK_INTERVAL_SECONDS', 0)
+        fresh = _jwt(300)
+        answer = mock.MagicMock(**{'json.return_value': {'access_token': fresh}})
+        hub.side_effect = [requests.ConnectionError('http://hub:8081'), answer]
+        provider = JupyterHubToken()
+        with mock.patch.object(connect, 'LOGGER') as logger:
+            assert provider() == connect.os.environ['KEYCLOAK_ACCESS_TOKEN']
+            assert provider() == fresh
+        assert logger.warning.call_args.args[1:] == ('ConnectionError',)  # the type alone, never the hub's address
