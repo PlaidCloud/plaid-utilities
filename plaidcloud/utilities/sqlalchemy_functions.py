@@ -386,7 +386,8 @@ def compile_custom_values(element, compiler, asfrom=False, **kw):
 
 
 #: Typed-staging compile switch (sc-23281). When set, `import_col` compiles to
-#: the bare staging column: the Parquet converter already parsed, typed and
+#: the bare staging column (an interval or json one, staged as text, keeps its
+#: cast): the Parquet converter already parsed, typed and
 #: coerced every value at conversion time (blank -> 0.0 for numeric/currency,
 #: blank -> NULL for temporal/integer/boolean, dates parsed per date_format,
 #: trailing negatives folded), so the text-parsing CASE machinery below must
@@ -419,13 +420,12 @@ def compile_import_col(element, compiler, **kw):
     if typed_staging.get():
         if dtype.value in ('interval', 'json'):
             # Neither has an Arrow mapping, so the Parquet converter stages
-            # both as TEXT (parquet_conversion.stages_as_text) — the projection
-            # must keep the old else-branch cast (col::interval /
-            # to_interval), the verified old text-staging shape. A bare
-            # passthrough would rely on the engine implicitly casting string
-            # staging into an Interval temp column, which was never verified
-            # (sc-23281 m-5). No blank CASE: the converter already turned
-            # blanks into real NULLs.
+            # both as TEXT (parquet_conversion.stages_as_text) and the
+            # projection keeps the text staging's cast: it is what parses
+            # json, and an interval's bare passthrough would rely on the
+            # engine implicitly casting string staging into an Interval temp
+            # column, which was never verified (sc-23281 m-5). No blank CASE:
+            # the converter already turned blanks into real NULLs.
             return compiler.process(
                 import_cast(col, dtype.value, date_format.value, trailing_negs.value), **kw)
         # Bare column, not CAST(col AS target): the staging column already
