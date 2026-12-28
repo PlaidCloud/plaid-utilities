@@ -424,8 +424,8 @@ def compile_import_col(element, compiler, **kw):
             # projection keeps the text staging's cast: it is what parses
             # json, and an interval's bare passthrough would rely on the
             # engine implicitly casting string staging into an Interval temp
-            # column, which was never verified (sc-23281 m-5). No blank CASE:
-            # the converter already turned blanks into real NULLs.
+            # column, which was never verified. No blank CASE: the converter
+            # already turned blanks into real NULLs.
             return compiler.process(
                 import_cast(col, dtype.value, date_format.value, trailing_negs.value), **kw)
         # Bare column, not CAST(col AS target): the staging column already

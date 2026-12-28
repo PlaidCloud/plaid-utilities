@@ -171,17 +171,25 @@ class TestStarrocksIntervalImport(StarrocksTest):
                 self.assertEqual(expected, row[0])
 
 
+_PARSED = 'parsed:'  # sqlite has no JSON type, so this tells a JSON value from a string that holds its text
+
+
 def _starrocks_parse_json(text):
-    """StarRocks' PARSE_JSON, a JSON value held as its JSON text: text that opens as an object, an array or a string and
-    isn't JSON is NULL, and any other text is a string, a number or true included."""
+    """StarRocks' PARSE_JSON: text that opens as an object, an array or a string and isn't JSON is NULL, and any other
+    text is a string, a number or true included."""
     if text is None:
         return None
     if text.lstrip()[:1] not in tuple('{["'):
-        return json.dumps(text)
+        return _PARSED + json.dumps(text)
     try:
-        return json.dumps(json.loads(text))
+        return _PARSED + json.dumps(json.loads(text))
     except ValueError:
         return None
+
+
+def _parsed_value(held):
+    assert held.startswith(_PARSED), f'{held[:60]!r} was not parsed'
+    return json.loads(held.removeprefix(_PARSED))
 
 
 class TestStarrocksJsonImport(StarrocksTest):
@@ -198,8 +206,8 @@ class TestStarrocksJsonImport(StarrocksTest):
         self.db.create_function(
             'concat', -1, lambda *parts: None if None in parts or len(''.join(parts)) > 1048576 else ''.join(parts))
         self.db.create_function('parse_json', 1, _starrocks_parse_json)
-        self.db.create_function('json_length', 1, lambda value: None if value is None else len(json.loads(value)))
-        self.db.create_function('json_query', 2, lambda value, path: json.dumps(json.loads(value)[int(path[2:-1])]))
+        self.db.create_function('json_length', 1, lambda held: None if held is None else len(_parsed_value(held)))
+        self.db.create_function('json_query', 2, lambda held, path: _PARSED + json.dumps(_parsed_value(held)[int(path[2:-1])]))
 
     def _landed(self, text):
         """What `text` lands as from the text staging and from the typed one, None for NULL."""
@@ -210,7 +218,7 @@ class TestStarrocksJsonImport(StarrocksTest):
                     dialect=self.eng.dialect, compile_kwargs={'render_postcompile': True})
             sql = re.sub(r'%\((\w+)\)s', r':\1', str(compiled))
             landed += self.db.execute(f'SELECT {sql}', {**compiled.params, 'import_col_1': text}).fetchone()
-        return [value if value is None else json.loads(value) for value in landed]
+        return [held if held is None else _parsed_value(held) for held in landed]
 
     def test_json_text_lands_as_the_value_it_spells(self):
         for text in ('{"a": 1}', ' {"a": [1, null]}\n', '[1, "b"]', '[]', '123', ' -1.5 ', '1e3', 'true', 'false', '"text"',
@@ -695,7 +703,8 @@ class TestTypedStagingImportCol(unittest.TestCase):
     def test_flag_on_compiles_to_bare_column(self):
         # The converter already parsed/typed/coerced the value, so every dtype
         # passes through — except interval and json, which stage as TEXT and keep
-        # their projection cast (see test_flag_on_interval_keeps_projection_cast).
+        # their projection cast (see test_flag_on_interval_keeps_projection_cast,
+        # and the two tests of JSON text after it).
         for dialect, dtype in IMPORT_COL_SNAPSHOTS:
             if dtype == 'interval':
                 continue
