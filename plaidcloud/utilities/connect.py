@@ -7,8 +7,10 @@
    Primarily used in UDFs
    """
 
+import hashlib
 import os
 import shutil
+from urllib.parse import urlsplit
 
 import requests
 from plaidcloud.rpc.logger import Logger
@@ -28,6 +30,28 @@ __author__ = 'Pat Buxton'
 __maintainer__ = 'Pat Buxton <patrick.buxton@tartansolutions.com>'
 __copyright__ = '© Copyright 2020, Tartan Solutions, Inc'
 __license__ = 'Apache 2.0'
+
+_SCRIPT_TIMEOUT_SECONDS = 30
+
+
+def _refuse_unless_https(module_name: str, url: str) -> None:
+    """Over anything else, whoever is on the network between here and the server can change what is sent."""
+    if urlsplit(url).scheme != 'https':
+        raise ValueError(f"Utility script {module_name} has to come from an https url, and not {url}")
+
+
+def _download_utility_script(module_name: str, url: str, sha256: str | None) -> str:
+    """The code at an https url, once each redirect on the way was https too and the content has the digest expected."""
+    _refuse_unless_https(module_name, url)
+    response = requests.get(url, timeout=_SCRIPT_TIMEOUT_SECONDS)
+    for step in (*response.history, response):
+        _refuse_unless_https(module_name, step.url)
+    response.raise_for_status()
+    digest = hashlib.sha256(response.content).hexdigest()
+    if sha256 is not None and digest != sha256.strip().lower():
+        raise ValueError(f"Utility script {module_name} is not the one expected: its SHA-256 is {digest}, and not {sha256}")
+    return response.text
+
 
 def create_connection(*args, **kwargs):
     """
@@ -170,20 +194,26 @@ class PlaidConnection(Connect, Connection):
             self,
             scripts: dict[str, str],
             reload: bool = True,
-    ):
+            sha256: dict[str, str] | None = None,
+    ) -> None:
         """
         Load remote utility scripts into plaidcloud.utilities.udf_helpers.{module}
 
+        A script can do whatever the UDF that loads it can, so load only what you trust. Nothing is loaded if any script is
+        refused.
+
         Args:
-            scripts: {module_name: url}
+            scripts: {module_name: url}, where each url is https
             reload: reload modules if already present
-            allowed_imports: optional allowlist of imports
+            sha256: optional {module_name: SHA-256 hex digest}. A script whose content has another digest is refused, so
+                a change to it at the url is not picked up until the digest here is changed too.
         """
+        sha256 = sha256 or {}
+        if unknown := sorted(set(sha256) - set(scripts)):
+            raise ValueError(f"A digest was given for a script that is not being loaded: {', '.join(unknown)}")
         scripts_to_load = {}
         for module_name, url in scripts.items():
-            response = requests.get(url)
-            response.raise_for_status()
-            code = response.text
+            code = _download_utility_script(module_name, url, sha256.get(module_name))
             try:
                 validate_utility_script(code)
             except ValueError as e:

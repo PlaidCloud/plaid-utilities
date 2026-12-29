@@ -1,28 +1,27 @@
 import ast
-import sys
 import importlib.util
+import sys
 
 DEFAULT_NAMESPACE: str = "plaidcloud.utilities.udf_helpers"
 
-ALLOWED_TOP_LEVEL_NODES = (
-    ast.FunctionDef,
-    ast.AsyncFunctionDef,
-    ast.ClassDef,
-    ast.Import,
-    ast.ImportFrom,
-    ast.Assign,
-    ast.AnnAssign,
-)
+#: Decorators that wrap a method and do nothing else as the class is defined.
+_METHOD_DECORATORS = frozenset({
+    'abstractmethod', 'cached_property', 'classmethod', 'deleter', 'getter', 'property', 'setter', 'staticmethod',
+})
+#: What builds an empty or plain container, as in a default of frozenset().
+_CONTAINERS = frozenset({'dict', 'frozenset', 'list', 'set', 'tuple'})
+
 
 class UtilityScriptValidationError(ValueError):
     pass
+
 
 def load_utility_scripts(
     scripts: dict[str, str],
     *,
     validate: bool = False,
     reload: bool = True,
-):
+) -> None:
     """
     Load utility scripts into plaidcloud.utilities.udf.{script_name}
 
@@ -76,9 +75,72 @@ def _is_constant_expr(node: ast.AST) -> bool:
     return False
 
 
+def _is_docstring(node: ast.stmt) -> bool:
+    return isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+
+
+def _is_method_decorator(node: ast.expr) -> bool:
+    """`@property`, `@functools.cached_property`, `@total.setter` and the like."""
+    name = node.attr if isinstance(node, ast.Attribute) else getattr(node, 'id', None)
+    return name in _METHOD_DECORATORS
+
+
+def _refuse_calls(*nodes: ast.AST | None) -> None:
+    """Refuse a call in anything that is evaluated as the script loads. What a lambda returns is not: it is evaluated when
+    the lambda is called."""
+    for node in filter(None, nodes):
+        if isinstance(node, ast.Call) and getattr(node.func, 'id', None) not in _CONTAINERS:
+            raise UtilityScriptValidationError(f"Function call not allowed while the script loads (line {node.lineno})")
+        _refuse_calls(*([node.args] if isinstance(node, ast.Lambda) else ast.iter_child_nodes(node)))
+
+
+def _validate_function(node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+    """The defaults and annotations of a function are evaluated as it is defined, and its body is not."""
+    _refuse_calls(*node.decorator_list, node.args, node.returns)
+
+
+def _validate_class(node: ast.ClassDef) -> None:
+    """The bases and the body of a class are evaluated as it is defined, the bodies of its methods are not."""
+    if node.decorator_list:
+        raise UtilityScriptValidationError(f"Decorators are not allowed (line {node.lineno})")
+    _refuse_calls(*node.bases, *node.keywords)
+    for statement in node.body:
+        match statement:
+            case ast.FunctionDef() | ast.AsyncFunctionDef():
+                if not all(map(_is_method_decorator, statement.decorator_list)):
+                    raise UtilityScriptValidationError(f"Decorator not allowed on a method (line {statement.lineno})")
+                _validate_function(statement)
+            case ast.ClassDef():
+                _validate_class(statement)
+            case ast.Assign() | ast.AnnAssign():
+                _refuse_calls(statement)
+            case ast.Pass() | ast.Import() | ast.ImportFrom() | ast.Expr(value=ast.Constant()):
+                pass
+            case _:
+                raise UtilityScriptValidationError(
+                    f"Disallowed statement in a class: {type(statement).__name__} (line {statement.lineno})"
+                )
+
+
+def _validate_assignment(node: ast.Assign | ast.AnnAssign) -> None:
+    if isinstance(node, ast.Assign):
+        if not all(isinstance(target, ast.Name) for target in node.targets):
+            raise UtilityScriptValidationError(f"Only simple name assignments allowed (line {node.lineno})")
+        if not _is_constant_expr(node.value):
+            raise UtilityScriptValidationError(f"Top-level assignments must be constants (line {node.lineno})")
+        return
+    if node.value and not _is_constant_expr(node.value):
+        raise UtilityScriptValidationError(f"Annotated assignment must be constant (line {node.lineno})")
+    _refuse_calls(node.target, node.annotation)
+
+
 def validate_utility_script(code: str) -> None:
     """
-    Validate that a utility script contains no executable top-level code.
+    Validate that a utility script only defines things as it loads, and calls nothing.
+
+    This is not a sandbox, and does not make it safe to load a script from someone you do not trust. An import runs the
+    module it names, a class can run code of its own through a base class or metaclass, and once loaded the functions can
+    do whatever the UDF that calls them can.
 
     Raises UtilityScriptValidationError on failure.
     """
@@ -87,77 +149,22 @@ def validate_utility_script(code: str) -> None:
     except SyntaxError as e:
         raise UtilityScriptValidationError(f"Syntax error: {e}") from e
 
-    for i, node in enumerate(tree.body):
-        # Allow module docstring ONLY
-        if (
-            i == 0
-            and isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            continue
-
-        # ❌ Disallow all other expressions (blocks function calls, etc.)
-        if isinstance(node, ast.Expr):
-            raise UtilityScriptValidationError(
-                f"Executable expression not allowed at top level "
-                f"(line {node.lineno})"
-            )
-
-        # ❌ Disallow decorators (execute at import time)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if node.decorator_list:
+    statements = tree.body[1:] if tree.body and _is_docstring(tree.body[0]) else tree.body
+    for node in statements:
+        match node:
+            case ast.Expr():
+                raise UtilityScriptValidationError(f"Executable expression not allowed at top level (line {node.lineno})")
+            case ast.FunctionDef() | ast.AsyncFunctionDef():
+                if node.decorator_list:
+                    raise UtilityScriptValidationError(f"Decorators are not allowed (line {node.lineno})")
+                _validate_function(node)
+            case ast.ClassDef():
+                _validate_class(node)
+            case ast.Assign() | ast.AnnAssign():
+                _validate_assignment(node)
+            case ast.Import() | ast.ImportFrom():
+                pass
+            case _:
                 raise UtilityScriptValidationError(
-                    f"Decorators are not allowed "
-                    f"(line {node.lineno})"
+                    f"Disallowed top-level statement: {type(node).__name__} (line {node.lineno})"
                 )
-
-        # ✅ Function / class definitions
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-
-        # ✅ Module imports
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            continue
-
-        # # ✅ Imports (optional allowlist)
-        # if isinstance(node, (ast.Import, ast.ImportFrom)):
-        #     if allowed_imports is not None:
-        #         for alias in node.names:
-        #             root = alias.name.split(".")[0]
-        #             if root not in allowed_imports:
-        #                 raise UtilityScriptValidationError(
-        #                     f"Import '{alias.name}' is not allowed "
-        #                     f"(line {node.lineno})"
-        #                 )
-        #     continue
-
-        # ✅ Constant-only assignments
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if not isinstance(target, ast.Name):
-                    raise UtilityScriptValidationError(
-                        f"Only simple name assignments allowed "
-                        f"(line {node.lineno})"
-                    )
-
-            if not _is_constant_expr(node.value):
-                raise UtilityScriptValidationError(
-                    f"Top-level assignments must be constants "
-                    f"(line {node.lineno})"
-                )
-            continue
-
-        if isinstance(node, ast.AnnAssign):
-            if node.value and not _is_constant_expr(node.value):
-                raise UtilityScriptValidationError(
-                    f"Annotated assignment must be constant "
-                    f"(line {node.lineno})"
-                )
-            continue
-
-        # ❌ Everything else is disallowed
-        raise UtilityScriptValidationError(
-            f"Disallowed top-level statement: {type(node).__name__} "
-            f"(line {node.lineno})"
-        )
