@@ -56,7 +56,7 @@ test = [
     "duckdb_engine",
 ]
 full = [
-    "plaidcloud-rpc[full]>=1.33.3",
+    "plaidcloud-rpc[full]>=1.34.0",
     "fastavro",
 ]
 xray = [
