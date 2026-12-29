@@ -1,12 +1,14 @@
 import ast
 import importlib.util
 import sys
+from collections.abc import Mapping
 
 DEFAULT_NAMESPACE: str = "plaidcloud.utilities.udf_helpers"
 
 #: Decorators that wrap a method and do nothing else as the class is defined.
 _METHOD_DECORATORS = frozenset({
-    'abstractmethod', 'cached_property', 'classmethod', 'deleter', 'getter', 'property', 'setter', 'staticmethod',
+    'abstractmethod', 'cache', 'cached_property', 'classmethod', 'contextmanager', 'deleter', 'getter', 'lru_cache',
+    'override', 'property', 'setter', 'staticmethod',
 })
 #: What builds an empty or plain container, as in a default of frozenset().
 _CONTAINERS = frozenset({'dict', 'frozenset', 'list', 'set', 'tuple'})
@@ -17,7 +19,7 @@ class UtilityScriptValidationError(ValueError):
 
 
 def load_utility_scripts(
-    scripts: dict[str, str],
+    scripts: Mapping[str, str | bytes],
     *,
     validate: bool = False,
     reload: bool = True,
@@ -26,7 +28,7 @@ def load_utility_scripts(
     Load utility scripts into plaidcloud.utilities.udf.{script_name}
 
     Args:
-        scripts: dict of {module_name: code}
+        scripts: dict of {module_name: code}. Code given as bytes is read as Python reads a source file
         reload: whether to reload modules if already present
     """
     namespace = DEFAULT_NAMESPACE  # Just for now, I don't think it makes sense to allow others at this time
@@ -75,10 +77,6 @@ def _is_constant_expr(node: ast.AST) -> bool:
     return False
 
 
-def _is_docstring(node: ast.stmt) -> bool:
-    return isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
-
-
 def _is_method_decorator(node: ast.expr) -> bool:
     """`@property`, `@functools.cached_property`, `@total.setter` and the like."""
     name = node.attr if isinstance(node, ast.Attribute) else getattr(node, 'id', None)
@@ -92,6 +90,13 @@ def _refuse_calls(*nodes: ast.AST | None) -> None:
         if isinstance(node, ast.Call) and getattr(node.func, 'id', None) not in _CONTAINERS:
             raise UtilityScriptValidationError(f"Function call not allowed while the script loads (line {node.lineno})")
         _refuse_calls(*([node.args] if isinstance(node, ast.Lambda) else ast.iter_child_nodes(node)))
+
+
+def _refuse_unless_names(node: ast.Assign | ast.AnnAssign) -> None:
+    """Assigning to an item or an attribute, as in `os.environ['X'] = '1'`, changes something that already exists."""
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    if not all(isinstance(target, ast.Name) for target in targets):
+        raise UtilityScriptValidationError(f"Only simple name assignments allowed (line {node.lineno})")
 
 
 def _validate_function(node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -113,6 +118,7 @@ def _validate_class(node: ast.ClassDef) -> None:
             case ast.ClassDef():
                 _validate_class(statement)
             case ast.Assign() | ast.AnnAssign():
+                _refuse_unless_names(statement)
                 _refuse_calls(statement)
             case ast.Pass() | ast.Import() | ast.ImportFrom() | ast.Expr(value=ast.Constant()):
                 pass
@@ -123,24 +129,21 @@ def _validate_class(node: ast.ClassDef) -> None:
 
 
 def _validate_assignment(node: ast.Assign | ast.AnnAssign) -> None:
-    if isinstance(node, ast.Assign):
-        if not all(isinstance(target, ast.Name) for target in node.targets):
-            raise UtilityScriptValidationError(f"Only simple name assignments allowed (line {node.lineno})")
-        if not _is_constant_expr(node.value):
-            raise UtilityScriptValidationError(f"Top-level assignments must be constants (line {node.lineno})")
-        return
+    _refuse_unless_names(node)
     if node.value and not _is_constant_expr(node.value):
-        raise UtilityScriptValidationError(f"Annotated assignment must be constant (line {node.lineno})")
-    _refuse_calls(node.target, node.annotation)
+        raise UtilityScriptValidationError(f"Top-level assignments must be constants (line {node.lineno})")
+    if isinstance(node, ast.AnnAssign):
+        _refuse_calls(node.annotation)
 
 
-def validate_utility_script(code: str) -> None:
+def validate_utility_script(code: str | bytes) -> None:
     """
-    Validate that a utility script only defines things as it loads, and calls nothing.
+    Validate that a utility script is written to define things as it loads, and not to act.
 
-    This is not a sandbox, and does not make it safe to load a script from someone you do not trust. An import runs the
-    module it names, a class can run code of its own through a base class or metaclass, and once loaded the functions can
-    do whatever the UDF that calls them can.
+    This catches a script that acts by mistake. It is not a sandbox, and does not make it safe to load a script from
+    someone you do not trust. The code is read and not run, so `list` or `property` is taken to be Python's own though a
+    script can give the name another meaning. An import runs the module it names, a class can run code of its own through
+    a base class, a metaclass or an operator, and once loaded the functions can do whatever the UDF that calls them can.
 
     Raises UtilityScriptValidationError on failure.
     """
@@ -149,8 +152,7 @@ def validate_utility_script(code: str) -> None:
     except SyntaxError as e:
         raise UtilityScriptValidationError(f"Syntax error: {e}") from e
 
-    statements = tree.body[1:] if tree.body and _is_docstring(tree.body[0]) else tree.body
-    for node in statements:
+    for node in tree.body[1:] if ast.get_docstring(tree) is not None else tree.body:
         match node:
             case ast.Expr():
                 raise UtilityScriptValidationError(f"Executable expression not allowed at top level (line {node.lineno})")

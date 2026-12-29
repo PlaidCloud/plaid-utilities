@@ -35,22 +35,10 @@ _SCRIPT_TIMEOUT_SECONDS = 30
 
 
 def _refuse_unless_https(module_name: str, url: str) -> None:
-    """Over anything else, whoever is on the network between here and the server can change what is sent."""
+    """Over anything else, whoever is on the network between here and the server can change what is sent. The url is left
+    out of the refusal, as it may hold a token."""
     if urlsplit(url).scheme != 'https':
-        raise ValueError(f"Utility script {module_name} has to come from an https url, and not {url}")
-
-
-def _download_utility_script(module_name: str, url: str, sha256: str | None) -> str:
-    """The code at an https url, once each redirect on the way was https too and the content has the digest expected."""
-    _refuse_unless_https(module_name, url)
-    response = requests.get(url, timeout=_SCRIPT_TIMEOUT_SECONDS)
-    for step in (*response.history, response):
-        _refuse_unless_https(module_name, step.url)
-    response.raise_for_status()
-    digest = hashlib.sha256(response.content).hexdigest()
-    if sha256 is not None and digest != sha256.strip().lower():
-        raise ValueError(f"Utility script {module_name} is not the one expected: its SHA-256 is {digest}, and not {sha256}")
-    return response.text
+        raise ValueError(f"Utility script {module_name} has to come from an https url, and so does any redirect on the way")
 
 
 def create_connection(*args, **kwargs):
@@ -200,11 +188,12 @@ class PlaidConnection(Connect, Connection):
         Load remote utility scripts into plaidcloud.utilities.udf_helpers.{module}
 
         A script can do whatever the UDF that loads it can, so load only what you trust. Nothing is loaded if any script is
-        refused.
+        refused. A script is read as Python reads a source file, whatever encoding the server says it has: as UTF-8, unless
+        the script itself declares another.
 
         Args:
             scripts: {module_name: url}, where each url is https
-            reload: reload modules if already present
+            reload: reload modules if already present. If not, a module already loaded is kept, whatever digest is given
             sha256: optional {module_name: SHA-256 hex digest}. A script whose content has another digest is refused, so
                 a change to it at the url is not picked up until the digest here is changed too.
         """
@@ -213,12 +202,22 @@ class PlaidConnection(Connect, Connection):
             raise ValueError(f"A digest was given for a script that is not being loaded: {', '.join(unknown)}")
         scripts_to_load = {}
         for module_name, url in scripts.items():
-            code = _download_utility_script(module_name, url, sha256.get(module_name))
+            _refuse_unless_https(module_name, url)
+            response = requests.get(url, timeout=_SCRIPT_TIMEOUT_SECONDS)
+            for step in (*response.history, response):
+                _refuse_unless_https(module_name, step.url)
+            response.raise_for_status()
+            digest = hashlib.sha256(response.content).hexdigest()
+            if module_name in sha256 and digest != (sha256[module_name] or '').strip().lower():
+                raise ValueError(
+                    f"Utility script {module_name} is not the one expected: "
+                    f"its SHA-256 is {digest}, and not {sha256[module_name]}"
+                )
             try:
-                validate_utility_script(code)
+                validate_utility_script(response.content)
             except ValueError as e:
                 raise ValueError(f"Invalid utility script: {module_name}: {e}") from e
-            scripts_to_load[module_name] = code
+            scripts_to_load[module_name] = response.content
 
         load_utility_scripts(scripts_to_load, reload=reload)
 

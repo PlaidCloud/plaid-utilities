@@ -48,6 +48,10 @@ RUNS_CODE_AS_IT_LOADS = {
     'annotated target':"a[ran.append('x')]: int = 1",
     'assignment': "a = ran.append('x')",
     'assignment to an attribute': "import os\nos.name = 'x'",
+    'annotated assignment to an item': "import os\nos.environ['X']: str = '1'",
+    'annotated assignment to an attribute': "import os\nos.name: str = 'x'",
+    'class body assignment to an item': "import os\nclass A:\n    os.environ['X'] = '1'",
+    'class body assignment to an attribute': "import os\nclass A:\n    os.name: str = 'x'",
     'statement': "if True: ran.append('x')",
 }
 
@@ -71,6 +75,7 @@ def test_an_ordinary_script_passes():
     validate_utility_script(textwrap.dedent('''
         """Helpers."""
         import functools
+        import typing
         from abc import ABCMeta, abstractmethod
         import numpy as np
         import pandas as pd
@@ -108,6 +113,14 @@ def test_an_ordinary_script_passes():
             def slow(self):
                 return list()
 
+            @functools.cache
+            def once(self):
+                return 1
+
+            @typing.override
+            def __repr__(self):
+                return 'x'
+
             @staticmethod
             def make():
                 return dict()
@@ -119,7 +132,7 @@ def test_an_ordinary_script_passes():
 
 
 @pytest.fixture
-def loaded_names():
+def unload_after_test():
     """Takes what a test loads out of the namespace again."""
     before = set(vars(udf_helpers))
     yield
@@ -129,7 +142,7 @@ def loaded_names():
 
 
 @pytest.fixture
-def served(monkeypatch, loaded_names):
+def served(monkeypatch, unload_after_test):
     """Serves CODE at any url. The test can change the response before it loads."""
     response = requests.Response()
     response.status_code, response.url, response._content, response.encoding = 200, URL, CODE.encode(), 'utf-8'
@@ -155,6 +168,12 @@ def test_a_url_that_is_not_https_is_refused_before_it_is_fetched(served, url):
     served.get.assert_not_called()
 
 
+def test_the_refusal_of_a_url_does_not_repeat_it(served):
+    with pytest.raises(ValueError, match='https url') as refusal:
+        _load({'helpers': 'http://scripts.example.com/helpers.py?token=abc123'})
+    assert 'abc123' not in str(refusal.value)
+
+
 @pytest.mark.parametrize('position', ['on the way', 'at the end'])
 def test_a_redirect_through_http_is_refused(served, position):
     insecure = requests.Response()
@@ -173,15 +192,25 @@ def test_a_script_with_the_digest_given_is_loaded(served):
     assert udf_helpers.helpers.double(4) == 8
 
 
+@pytest.mark.parametrize('content_type', ['text/plain', 'text/plain; charset=cp1252', 'text/plain; charset=utf-8'])
+def test_what_runs_is_what_the_digest_was_taken_of_whatever_encoding_the_server_names(served, content_type):
+    script = "SIGN = 'café €'\n".encode()
+    served.response._content = script
+    served.response.encoding = requests.utils.get_encoding_from_headers({'content-type': content_type})
+    _load({'helpers': URL}, sha256={'helpers': hashlib.sha256(script).hexdigest()})
+    assert udf_helpers.helpers.SIGN == 'café €'
+
+
 def test_a_script_with_another_digest_is_refused(served):
     with pytest.raises(ValueError, match='helpers is not the one expected'):
         _load({'helpers': URL}, sha256={'helpers': hashlib.sha256(b'what it was').hexdigest()})
     assert not hasattr(udf_helpers, 'helpers')
 
 
-def test_an_empty_digest_is_not_taken_for_no_digest(served):
+@pytest.mark.parametrize('empty', ['', None])
+def test_an_empty_digest_is_not_taken_for_no_digest(served, empty):
     with pytest.raises(ValueError, match='is not the one expected'):
-        _load({'helpers': URL}, sha256={'helpers': ''})
+        _load({'helpers': URL}, sha256={'helpers': empty})
 
 
 def test_a_digest_for_a_script_that_is_not_loaded_is_refused(served):
@@ -205,6 +234,6 @@ def test_no_script_is_loaded_when_one_is_refused(served):
     assert not hasattr(udf_helpers, 'first')
 
 
-def test_scripts_of_the_project_are_not_held_to_the_rules_for_remote_ones(loaded_names):
+def test_scripts_of_the_project_are_not_held_to_the_rules_for_remote_ones(unload_after_test):
     load_utility_scripts({'own': 'import math\nROOT = math.sqrt(16)'})
     assert udf_helpers.own.ROOT == 4
