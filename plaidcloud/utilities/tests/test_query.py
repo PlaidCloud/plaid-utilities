@@ -1290,6 +1290,27 @@ class TestUpload(unittest.TestCase):
             kwargs['headers']['Authorization'], 'Bearer callable-token'
         )
 
+    def test_upload_asks_a_connects_token_provider(self):
+        """A Connect's `auth_token` is the token it started with, which may have expired since."""
+        rpc = make_mock_rpc()
+        rpc.__class__ = query.Connect
+        rpc.token_provider = lambda: 'renewed'
+        conn = make_connection(rpc=rpc)
+        with patch.object(query.requests.sessions, 'Session') as mock_session_cls:
+            session = mock_session_cls.return_value.__enter__.return_value
+            conn._upload('tab-1', 'parquet', 'p', b'')
+        self.assertEqual(session.post.call_args.kwargs['headers']['Authorization'], 'Bearer renewed')
+
+    def test_upload_sends_the_auth_token_of_a_connect_without_a_provider(self):
+        rpc = make_mock_rpc()
+        rpc.__class__ = query.Connect
+        rpc.token_provider = None
+        conn = make_connection(rpc=rpc)
+        with patch.object(query.requests.sessions, 'Session') as mock_session_cls:
+            session = mock_session_cls.return_value.__enter__.return_value
+            conn._upload('tab-1', 'parquet', 'p', b'')
+        self.assertEqual(session.post.call_args.kwargs['headers']['Authorization'], 'Bearer tok')
+
 
 # ---------------------------------------------------------------------------
 # Connection.bulk_insert_dataframe
