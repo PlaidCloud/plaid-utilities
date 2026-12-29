@@ -8,7 +8,9 @@ import logging
 import re
 import uuid
 from collections import Counter
+from collections.abc import Iterator
 from copy import deepcopy
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import sqlalchemy
@@ -121,6 +123,13 @@ _FORMAT_METHODS = frozenset({'format', 'format_map'})
 # they must be blocked by name regardless of root. No SQL function shares these
 # names, so — unlike _FORMAT_METHODS — there is no func.* exemption.
 _RAW_SQL_METHODS = frozenset({'prefix_with', 'suffix_with', 'with_hint', 'with_statement_hint'})
+#: Methods that change an object in place. A supplied column leads to the step's own query, so with one of these an
+#: expression could write SQL into that query and still evaluate to something harmless.
+_CHANGING_METHODS = frozenset({
+    'add', 'append', 'clear', 'difference_update', 'discard', 'extend', 'insert', 'intersection_update', 'pop', 'popitem',
+    'remove', 'reverse', 'setdefault', 'sort', 'symmetric_difference_update', 'update',
+    'append_column', 'append_constraint', 'append_foreign_key',
+})
 
 _FUNCTION_GENERATOR = type(sqlalchemy.func)
 #: What `func.<name>` finds on the generator itself instead of building a SQL function of that name.
@@ -448,6 +457,12 @@ def _assert_safe_expression(source, safe_dict=None):
                         source, node.attr
                     )
                 )
+            # Directly off a name it is a column (`table.sort`), and off func a
+            # SQL function; the collection behind `table` refuses changes itself.
+            if (node.attr in _CHANGING_METHODS and not isinstance(node.value, ast.Name)
+                    and _attr_root_name(node) != 'func'):
+                raise SQLExpressionError(
+                    f'Error in expression:\n    {source}\nAccess to attribute {node.attr!r} is not permitted.')
             # A sqlalchemy-rooted chain otherwise reaches os/subprocess via
             # non-underscore re-exports (sqlalchemy.log.logging.os) or raw SQL
             # (sqlalchemy.text).
@@ -470,6 +485,11 @@ _STATEMENT_WORDS = re.compile(
     r'\b(?:select|from|union|intersect|except|insert|update|delete|drop|create|alter|merge|with|values|into|join|table)\b',
     re.IGNORECASE)
 _CUSTOM_OPERATOR = re.compile(r'[!%&*+:?\-/<=>@^|~]{1,4}|[A-Za-z]+(?: [A-Za-z]+){0,3}')
+#: A number or a single name, which is all that a type's length, precision, scale or collation can be. A collation such as
+#: `en-US-x-icu` has hyphens in it, but never two together, which would start a comment.
+_PLAIN_TYPE_PARAMETER = re.compile(r'\w+(?:[.@-]\w+)*', re.ASCII)
+#: What SQLAlchemy keeps on a type for itself; no SQL is written from it.
+_TYPE_BOOKKEEPING = frozenset({'dispatch', 'comparator_factory'})
 
 
 def _holds_a_statement(sql: str) -> bool:
@@ -479,26 +499,138 @@ def _holds_a_statement(sql: str) -> bool:
         _STATEMENT_WORDS.search(_FROM_BEFORE_A_VALUE.sub(r'\1 ', sql)) is not None)
 
 
-def _raw_sql_reason(result: object) -> str | None:
-    """Why the text that an evaluated expression writes into SQL as it is (`literal_column`, `.op()`) is refused, when
-    it is: `_assert_safe_expression` checks names, never the strings handed to them. It looks for words and does not
-    parse."""
+class _SuppliedColumns:
+    """The columns an eval context gives an expression, with the tables and types they bring. The step built them, not
+    the author of the expression, so they are not checked."""
+
+    def __init__(self, context: dict[str, Any]) -> None:
+        self._collections = [value for value in context.values() if isinstance(value, sqlalchemy.sql.base.ColumnCollection)]
+
+    @cached_property
+    def _tables(self) -> set[sqlalchemy.FromClause]:
+        return {column.table for columns in self._collections for column in columns
+                if isinstance(getattr(column, 'table', None), sqlalchemy.FromClause)}
+
+    @cached_property
+    def _type_ids(self) -> set[int]:
+        return {id(column.type) for columns in self._collections for column in columns}
+
+    def __contains__(self, element: sqlalchemy.sql.ClauseElement) -> bool:
+        if isinstance(element, sqlalchemy.FromClause):
+            return element in self._tables
+        return isinstance(element, sqlalchemy.ColumnElement) and any(
+            columns.contains_column(element) for columns in self._collections)
+
+    def brings_type(self, value_type: sqlalchemy.types.TypeEngine) -> bool:
+        return id(value_type) in self._type_ids
+
+
+def _elements_added_by(result: sqlalchemy.sql.ClauseElement, supplied: _SuppliedColumns) -> Iterator[sqlalchemy.sql.ClauseElement]:
+    """Every element an expression adds to the query, stopping at what it was supplied with.
+
+    `visitors.iterate` takes a column for a leaf, but the subquery, CTE or function it is a column of is written into
+    the FROM, so this goes on from a column to its table. `visited` holds the elements themselves because one that was
+    freed could give its hash to the next.
+    """
+    visited = {}
+    waiting = [result]
+    while waiting:
+        element = waiting.pop()
+        if hash(element) in visited or element in supplied:
+            continue
+        visited[hash(element)] = element
+        yield element
+        waiting.extend(element.get_children())
+        table = getattr(element, 'table', None)
+        if isinstance(table, sqlalchemy.FromClause):
+            waiting.append(table)
+
+
+def _literal_column_reason(element: sqlalchemy.sql.ClauseElement) -> str | None:
+    if not (isinstance(element, sqlalchemy.sql.elements.ColumnClause) and element.is_literal):
+        return None
+    text = str(element.name)
+    unquoted = _QUOTED.sub(' ? ', text)
+    if _UNREADABLE_QUOTING.search(unquoted) or re.search(r"""\\['"`]""", text):
+        return (f'literal_column({text!r}) has quotes that cannot be checked. Close each one, write a quote '
+                'inside quoted text as two, and do not put a backslash before a quote or use $$ or $tag$.')
+    if _holds_a_statement(unquoted):
+        return f'literal_column({text!r}) may not contain a statement or subquery.'
+    return None
+
+
+def _operator_reason(element: sqlalchemy.sql.ClauseElement) -> str | None:
+    opstring = getattr(getattr(element, 'operator', None), 'opstring', None)
+    if opstring is not None and (
+            not _CUSTOM_OPERATOR.fullmatch(opstring) or _holds_a_statement(opstring)
+            or {w.lower() for w in opstring.split()} & {'or', 'xor'}):
+        return f'operator {opstring!r} is not permitted.'
+    return None
+
+
+def _sources_of(element: sqlalchemy.sql.ClauseElement) -> list[object]:
+    """What an element was told to take rows from: the `select_from` and `join` of a SELECT, the sides of a join, or what
+    an alias stands for.
+
+    `Select.get_final_froms` is public and gives the first of these, but by compiling the query for no dialect in
+    particular, and an expression need only compile for the engine it runs on."""
+    if isinstance(element, sqlalchemy.Select):
+        return [*element._from_obj, *(side for target, _, left, _ in element._setup_joins for side in (target, left))]
+    if isinstance(element, sqlalchemy.Join):
+        return [element.left, element.right]
+    if isinstance(element, sqlalchemy.sql.selectable.AliasedReturnsRows):
+        return [element.element]
+    return []
+
+
+def _outside_source_reason(element: sqlalchemy.sql.ClauseElement) -> str | None:
+    """Why an element that reads or writes rows outside the step's own tables is refused. No string has to name the
+    table: `table.a.table.to_metadata(..., schema=..., name=...)` is any table in the warehouse."""
+    if isinstance(element, sqlalchemy.sql.dml.UpdateBase):
+        return 'An expression may not insert, update or delete rows.'
+    if isinstance(element, sqlalchemy.TableClause):
+        return f"An expression may only read this step's tables, and {element.name!r} is not one of them."
+    if any(isinstance(source, sqlalchemy.sql.functions.FunctionElement) for source in _sources_of(element)):
+        return "An expression may only read this step's tables, not the rows a function returns."
+    return None
+
+
+def _refused_type_parameters(value_type: sqlalchemy.types.TypeEngine) -> Iterator[object]:
+    """The parameters of a type, and of any type inside it, that are neither a number nor a single name. A CAST writes
+    them into SQL as they are, so `String('10)) || ...')` would close the CAST and go on."""
+    if isinstance(value_type, sqlalchemy.types.SchemaType):
+        return
+    parameters = [value for name, value in vars(value_type).items() if not name.startswith('_') and name not in _TYPE_BOOKKEEPING]
+    for parameter in (*parameters, *value_type._variant_mapping.values()):
+        if isinstance(parameter, sqlalchemy.types.TypeEngine):
+            yield from _refused_type_parameters(parameter)
+        elif not (parameter is None or isinstance(parameter, (int, float))
+                  or (isinstance(parameter, str) and _PLAIN_TYPE_PARAMETER.fullmatch(parameter))):
+            yield parameter
+
+
+def _type_reason(element: sqlalchemy.sql.ClauseElement, supplied: _SuppliedColumns) -> str | None:
+    value_type = getattr(element, 'type', None)
+    if not isinstance(value_type, sqlalchemy.types.TypeEngine):
+        return None
+    refused = next(_refused_type_parameters(value_type), None)
+    if refused is None or supplied.brings_type(value_type):
+        return None
+    return f'{str(refused)!r} is not a length, precision, scale or collation. Give a number or a single name.'
+
+
+def _raw_sql_reason(result: object, context: dict[str, Any]) -> str | None:
+    """Why an evaluated expression is refused for the SQL it writes, when it is: `_assert_safe_expression` checks names,
+    never the strings handed to them or the tables reached through them. The text of a `literal_column` or `.op()` is
+    searched for words and not parsed. `context` is what the expression was evaluated with."""
     if not isinstance(result, sqlalchemy.sql.ClauseElement):
         return None
-    for node in visitors.iterate(result):
-        if isinstance(node, sqlalchemy.sql.elements.ColumnClause) and node.is_literal:
-            text = str(node.name)
-            unquoted = _QUOTED.sub(' ? ', text)
-            if _UNREADABLE_QUOTING.search(unquoted) or re.search(r"""\\['"`]""", text):
-                return (f'literal_column({text!r}) has quotes that cannot be checked. Close each one, write a quote '
-                        'inside quoted text as two, and do not put a backslash before a quote or use $$ or $tag$.')
-            if _holds_a_statement(unquoted):
-                return f'literal_column({text!r}) may not contain a statement or subquery.'
-        opstring = getattr(getattr(node, 'operator', None), 'opstring', None)
-        if opstring is not None and (
-                not _CUSTOM_OPERATOR.fullmatch(opstring) or _holds_a_statement(opstring)
-                or {w.lower() for w in opstring.split()} & {'or', 'xor'}):
-            return f'operator {opstring!r} is not permitted.'
+    supplied = _SuppliedColumns(context)
+    for element in _elements_added_by(result, supplied):
+        reason = (_literal_column_reason(element) or _operator_reason(element) or _outside_source_reason(element)
+                  or _type_reason(element, supplied))
+        if reason:
+            return reason
     return None
 
 
@@ -579,7 +711,7 @@ def eval_expression(expression: str, variables: dict | None, tables: list[sqlalc
             + '    {}\n'.format(expression)
             + message
         )
-    if reason := _raw_sql_reason(result) or several_values_reason(result, value_type):
+    if reason := _raw_sql_reason(result, safe_dict) or several_values_reason(result, value_type):
         raise SQLExpressionError(f'Error in expression:\n    {expression}\n{reason}')
     return result
 
@@ -1997,9 +2129,9 @@ def apply_output_filter(original_query, filter_where: str, variables: dict = Non
 
 
 def import_data_query(
-    project_id, target_table_id, source_columns, target_columns, date_format='',
-    trailing_negatives=False, config=None, variables=None, temp_table_id=None,
-):
+    project_id: str, target_table_id: str, source_columns: list[dict], target_columns: list[dict], date_format: str = '',
+    trailing_negatives: bool = False, config: dict | None = None, variables: dict | None = None, temp_table_id: str | None = None,
+) -> sqlalchemy.Insert:
     """Provides a SQLAlchemy insert query to transfer data from a text import temporary table into the target table.
 
     Notes:
@@ -2045,7 +2177,7 @@ def import_data_query(
                 tc,
                 'expression',
                 tc.get('expression')
-                or f"""func.import_col(get_column(table, {repr(tc['source'])}), {repr(tc['dtype'])}, '{date_format}', {trailing_negatives or False})""",
+                or f"""func.import_col(get_column(table, {repr(tc['source'])}), {repr(tc['dtype'])}, {(date_format or '')!r}, {bool(trailing_negatives)})""",
             )
 
         def add_magic_column_source(tc):
@@ -2353,7 +2485,7 @@ def eval_rule(rule: str, variables: dict | None, tables: list[sqlalchemy.Table],
         raise SQLExpressionError(
             f'Error in rule evaluation:\n{rule}\n' + str(e)
         )
-    if reason := _raw_sql_reason(result) or several_values_reason(result):
+    if reason := _raw_sql_reason(result, safe_dict) or several_values_reason(result):
         raise SQLExpressionError(f'Error in rule evaluation:\n{rule}\n{reason}')
     return result
 

@@ -5,25 +5,28 @@ import collections
 import functools
 import re
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
 import sqlalchemy
-from sqlalchemy.exc import SAWarning, CompileError
-from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.sql.compiler import SQLCompiler
-from sqlalchemy.sql.functions import FunctionElement, GenericFunction, ReturnTypeFromArgs, sum, mode as sa_mode
-from sqlalchemy.types import Numeric, Boolean, Double
-from sqlalchemy.sql import operators
-from sqlalchemy.sql.elements import ColumnElement, UnaryExpression, WithinGroup
-from sqlalchemy.sql.expression import FromClause
-from sqlalchemy.sql import case, func
-
-from toolz.dicttoolz import dissoc
-from plaidcloud.rpc.type_conversion import postgres_to_python_date_format, python_to_postgres_date_format, date_format_from_datetime_format
 from plaidcloud.rpc.database import PlaidDate, PlaidTimestamp
+from plaidcloud.rpc.type_conversion import (
+    date_format_from_datetime_format,
+    postgres_to_python_date_format,
+    python_to_postgres_date_format,
+)
+from sqlalchemy.exc import CompileError, SAWarning
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql import case, func, operators
+from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.elements import BindParameter, ClauseElement, ColumnElement, UnaryExpression, WithinGroup
+from sqlalchemy.sql.expression import FromClause
+from sqlalchemy.sql.functions import FunctionElement, GenericFunction, ReturnTypeFromArgs, sum
+from sqlalchemy.sql.functions import mode as sa_mode
+from sqlalchemy.types import Boolean, Double, Numeric
+from toolz.dicttoolz import dissoc
 
 __author__ = 'Paul Morel'
 __copyright__ = 'Copyright 2010-2022, Tartan Solutions, Inc'
@@ -904,12 +907,23 @@ with warnings.catch_warnings():
         inherit_cache = False  # the rendering reads the field's value
 
 
+_EXTRACT_FIELD = re.compile(r'[A-Za-z_]+')
+
+
+def _extract_field_name(field: BindParameter) -> str:
+    """The field of an EXTRACT, which is written into the SQL as a bare word and so can be nothing else."""
+    name = field.effective_value
+    if not (isinstance(name, str) and _EXTRACT_FIELD.fullmatch(name)):
+        raise CompileError(f'extract({name!r}, ...): the field has to be a single word, such as year')
+    return name
+
+
 # This one should work with databend, assuming timestamp types are the same
 @compiles(safe_extract)
-def compile_safe_extract(element, compiler, **kw):
+def compile_safe_extract(element: safe_extract, compiler: SQLCompiler, **kw: Any) -> str:
     field, timestamp, *args = list(element.clauses)
 
-    field = field.effective_value
+    field = _extract_field_name(field)
     if not isinstance(timestamp.type, (sqlalchemy.TIMESTAMP, sqlalchemy.DateTime, sqlalchemy.Date, sqlalchemy.Interval, PlaidDate, PlaidTimestamp)):
         timestamp = func.to_timestamp(timestamp)
 
@@ -1996,6 +2010,11 @@ class sql_date_add(GenericFunction):
 
         super().__init__(*clauses, **kwargs)
 
+    def get_children(self, **kw: Any) -> Iterable[ClauseElement]:
+        """The clauses, then each addition that is SQL: it is written too, so a check that walks the expression has to
+        see it."""
+        return [*super().get_children(**kw), *(value for value in self.additions.values() if isinstance(value, ClauseElement))]
+
 @compiles(sql_date_add)
 def compile_sql_date_add(element, compiler, **kw):
     dt, *args = list(element.clauses)
@@ -2051,7 +2070,7 @@ class sql_to_char(GenericFunction):
     inherit_cache = False  # the rendering reads the format's value
 
 @compiles(sql_to_char, 'databend')
-def compile_to_char_databend(element, compiler, **kw):
+def compile_to_char_databend(element: sql_to_char, compiler: SQLCompiler, **kw: Any) -> str:
     # These already in use format strings are supported*
     # 'YYYYMMDD'
     # 'YYYY-MM-DD'
@@ -2080,7 +2099,7 @@ def compile_to_char_databend(element, compiler, **kw):
 
     if '0' in format_ or '9' in format_:
         format_ = format_.replace('L', '$').replace('D', '.')
-        return f'to_char({compiler.process(source)}, \'{format_}\')'
+        return f'to_char({compiler.process(source)}, {compiler.render_literal_value(format_, sqlalchemy.String())})'
     else:
         if format_ and '%' not in format_:
             format_ = postgres_to_python_date_format(format_)

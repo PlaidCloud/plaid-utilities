@@ -1,8 +1,12 @@
 # coding=utf-8
 
-import sqlalchemy
+import re
+from typing import Any
+
+from sqlalchemy.exc import CompileError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.ddl import CreateColumn
+
 try:
     from sqlalchemy.sql.ddl import _DropView
 except ImportError:
@@ -12,12 +16,11 @@ except ImportError:
     from sqlalchemy.sql.ddl import DropView as _DropView
 try:
     from sqlalchemy.sql.ddl import _CreateBase as CreateBase
-except:
+except ImportError:
     from sqlalchemy.sql.ddl import _CreateDropBase as CreateBase
 
-from sqlalchemy.sql.compiler import Compiled
 from sqlalchemy.sql import sqltypes
-
+from sqlalchemy.sql.compiler import Compiled, DDLCompiler
 
 __author__ = 'Patrick Buxton'
 __copyright__ = 'Copyright 2024-2024, Tartan Solutions, Inc'
@@ -98,13 +101,30 @@ class DropView(_DropView):
         self.materialized = materialized
         self.cascade = cascade
 
+_BARE_OPTION = re.compile(r'[\w.+-]+', re.ASCII)
+
+
+def _bare_view_option(option: object) -> str:
+    """A view option's name or value as `WITH (name=value)` takes it: a single word or number, which needs no quotes."""
+    text = str(option)
+    if not _BARE_OPTION.fullmatch(text) or '--' in text:
+        raise CompileError(f'View option {text!r} has to be a single word or number')
+    return text
+
+
+def _quoted_view_property(name_or_value: object) -> str:
+    """A materialized view property's name or value as StarRocks takes it, in double quotes."""
+    escaped = str(name_or_value).replace('\\', '\\\\').replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 # generic - postgres, greenplum
 # Also valid for Snowflake (sc-23158 WS-B5): CREATE [OR REPLACE] [MATERIALIZED]
 # VIEW [IF NOT EXISTS] <name> [(<column_list>)] AS <select> is all documented
 # syntax there; only the Postgres WITH-options branch is PG-specific (Snowflake
 # view options are keyword parameters, which nothing passes on that engine).
 @compiles(CreateView)
-def visit_create_view(create, compiler, **kw):
+def visit_create_view(create: CreateView, compiler: DDLCompiler, **kw: Any) -> str:
     view = create.element
     preparer = compiler.preparer
     text = "\nCREATE "
@@ -126,7 +146,7 @@ def visit_create_view(create, compiler, **kw):
     if create.options:
         ops = []
         for opname, opval in create.options.items():
-            ops.append('='.join([str(opname), str(opval)]))
+            ops.append(f'{_bare_view_option(opname)}={_bare_view_option(opval)}')
 
         text += 'WITH (%s) ' % (', '.join(ops))
 
@@ -140,7 +160,7 @@ def visit_create_view(create, compiler, **kw):
 
 
 @compiles(CreateView, 'starrocks')
-def visit_create_view_starrocks(create, compiler, **kw):
+def visit_create_view_starrocks(create: CreateView, compiler: DDLCompiler, **kw: Any) -> str:
     view = create.element
     preparer = compiler.preparer
     text = "\nCREATE "
@@ -180,7 +200,7 @@ def visit_create_view_starrocks(create, compiler, **kw):
         if create.options:
             ops = []
             for opname, opval in create.options.items():
-                ops.append(f'"{str(opname)}"="{str(opval)}"')
+                ops.append(f'{_quoted_view_property(opname)}={_quoted_view_property(opval)}')
             text += 'PROPERTIES (%s) ' % (', '.join(ops))
 
     compiled_selectable = (

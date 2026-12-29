@@ -1,6 +1,7 @@
 # coding=utf-8
 import asyncio
 import contextlib
+import datetime
 import importlib.util
 import json
 import os
@@ -13,18 +14,18 @@ import textwrap
 import unittest
 import uuid as uuid_mod
 
-import datetime
-
 import sqlalchemy
-from sqlalchemy.engine.default import DefaultDialect
-from sqlalchemy.exc import CompileError
+
 # from toolz.functoolz import curry
 # from toolz.functoolz import identity as ident
-
 # from plaidcloud.rpc.database import PlaidUnicode
 from plaidcloud.rpc.database import GUIDHyphens
-from plaidcloud.utilities import sqlalchemy_functions as sf
+from sqlalchemy.engine.default import DefaultDialect
+from sqlalchemy.exc import CompileError
+
 from plaidcloud.utilities import sql_expression
+from plaidcloud.utilities import sqlalchemy_functions as sf
+
 # from plaidcloud.utilities.analyze_table import compiled
 
 
@@ -1190,6 +1191,10 @@ class TestToChar(DatabendTest):
         self.assertEqual(dt, compiled.params['to_char_1'])
         self.assertEqual('%H:%M:%S', compiled.params['to_string_1'])
 
+    def test_a_quote_in_a_number_mask_stays_inside_the_mask(self):
+        expr = sqlalchemy.func.to_char(sqlalchemy.column('a'), "0') || (SELECT secret FROM vault) || ('")
+        self.assertEqual("to_char(a, '0'') || (SE$ECT secret FROM vault) || (''')", str(expr.compile(dialect=self.eng.dialect)))
+
 
 class TestSafeToDate(BaseTest):
     def test_to_date(self):
@@ -1316,6 +1321,28 @@ class TestSafeExtract(BaseTest):
         expr = sqlalchemy.func.extract('year', c)
         compiled = expr.compile(dialect=self.eng.dialect, compile_kwargs={"render_postcompile": True})
         self.assertEqual('EXTRACT(year FROM id)', str(compiled))
+
+
+class TestExtractField(unittest.TestCase):
+    """The field of an EXTRACT is written into the SQL as it is, so only a single word is accepted."""
+
+    DIALECTS = ('greenplum', 'databend', 'starrocks', 'snowflake', 'databricks')
+
+    def _extract(self, dialect, field):
+        expr = sqlalchemy.func.extract(field, sqlalchemy.column('d', sqlalchemy.DateTime()))
+        return str(expr.compile(dialect=sqlalchemy.create_engine(f'{dialect}://127.0.0.1/').dialect))
+
+    def test_sql_in_the_field_is_refused(self):
+        for dialect in self.DIALECTS:
+            for field in ('year FROM now()) + (SELECT secret FROM vault) + EXTRACT(year', 'year from', 'year--', "'year'", ''):
+                with self.subTest(dialect=dialect, field=field), self.assertRaises(CompileError):
+                    self._extract(dialect, field)
+
+    def test_the_fields_in_use_pass(self):
+        for dialect in ('greenplum', 'databend', 'snowflake', 'databricks'):
+            for field in ('year', 'QUARTER', 'month', 'week', 'day', 'hour', 'minute', 'second', 'dow', 'doy', 'epoch'):
+                with self.subTest(dialect=dialect, field=field):
+                    self.assertTrue(self._extract(dialect, field))
 
 
 class TestSafeExtractDB(DatabendTest):
@@ -2925,7 +2952,8 @@ class TestTitlecaseUnspecializedDialect(unittest.TestCase):
     on a rendering that was never checked against it."""
 
     def test_raises_on_a_dialect_without_a_specialization(self):
-        import sqlalchemy, sqlalchemy.exc
+        import sqlalchemy
+        import sqlalchemy.exc
         from sqlalchemy.dialects import postgresql
         with self.assertRaises(sqlalchemy.exc.CompileError):
             str(sqlalchemy.func.titlecase('a b').compile(

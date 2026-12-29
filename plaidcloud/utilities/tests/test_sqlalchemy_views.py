@@ -1,11 +1,11 @@
 # coding=utf-8
 import unittest
-# import pytest
 
+# import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import declarative_base
-from plaidcloud.utilities import sqlalchemy_views as vw
 
+from plaidcloud.utilities import sqlalchemy_views as vw
 
 __author__ = "Pat Buxton"
 __copyright__ = "© Copyright 2024-2024, Tartan Solutions, Inc"
@@ -788,6 +788,24 @@ class TestDropViewSnowflake(SnowflakeTest):
 
         compiled = expr.compile(dialect=self.eng.dialect, compile_kwargs={"render_postcompile": True})
         self.assertEqual('\nDROP MATERIALIZED VIEW public."article-vw"', str(compiled))
+
+
+class TestViewOptionText(unittest.TestCase):
+    """The options of a view are text from outside the statement, and stay inside their own name or value."""
+
+    def _create(self, dialect, options):
+        view = sa.Table('vw', sa.MetaData(), schema='public')
+        create = vw.CreateView(view, selectable=sa.select(Article.id), materialized=True, options=options)
+        return str(create.compile(dialect=sa.create_engine(f'{dialect}://127.0.0.1/').dialect))
+
+    def test_a_with_option_is_a_single_word_or_number(self):
+        self.assertIn('WITH (fillfactor=70, a.b=on) AS', self._create('greenplum', {'fillfactor': 70, 'a.b': 'on'}))
+        for options in ({'k': 'v) AS SELECT 1 --'}, {'k=v) AS SELECT 1 --': 'v'}, {'k': '1--'}, {'k': ''}):
+            with self.subTest(options=options), self.assertRaises(sa.exc.CompileError):
+                self._create('greenplum', options)
+
+    def test_a_starrocks_property_is_escaped(self):
+        self.assertIn(r'PROPERTIES ("k\"1"="v\") AS SELECT 1 --\\") AS', self._create('starrocks', {'k"1': 'v") AS SELECT 1 --\\'}))
 
 
 class TestCreateViewSnowflake(SnowflakeTest):
