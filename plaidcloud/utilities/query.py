@@ -693,7 +693,7 @@ class Connection:
             'upload_path': upload_path,
         }
         # A Connect keeps its provider apart from `auth_token`, which on it is only the token it started with. Ask for the
-        # provider on a Connect alone: any other rpc answers an unknown attribute with a callable namespace.
+        # provider on a Connect alone: any other rpc answers an unknown attribute with a truthy `Namespace`, not a token.
         token = (isinstance(self.rpc, Connect) and self.rpc.token_provider) or self.rpc.auth_token
         headers = {
             "Authorization": f'Bearer {token() if callable(token) else token}'
