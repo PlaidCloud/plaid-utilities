@@ -829,6 +829,16 @@ class TestGetFromClause(TestSQLExpression):
             'SELECT CAST(5 AS TEXT) AS "TargetColumn"',
         )
 
+    def test_sql_in_the_text_of_a_number_or_date_is_refused_as_a_constant(self):
+        for dtype, constant in (('numeric', '1 || (SELECT 1)'), ('date', "1') || (SELECT 1) || ('"), ('numeric', '{amount}')):
+            column = {'constant': constant, 'target': 'TargetColumn', 'source': 'TargetColumn', 'dtype': dtype}
+            variables = {'amount': '(SELECT 1)'}
+            with self.subTest(dtype=dtype, constant=constant):
+                with self.assertRaisesRegex(se.SQLExpressionError, "constant for column 'TargetColumn' .* may not contain"):
+                    se.get_from_clause([self.table], column, self.source_column_configs, variables=variables)
+                with self.assertRaisesRegex(se.SQLExpressionError, "constant for column 'TargetColumn' .* may not contain"):
+                    se.get_update_value(column, self.table, {'TargetColumn': dtype}, variables)
+
     def test_boolean_constant(self):
         self.assertEquivalent(
             se.get_from_clause(
@@ -2854,6 +2864,14 @@ class TestApplyRules(TestSQLExpression):
             self.apply(df_rules)
         self.assertIn('R0002', str(raised.exception))
         self.assertIn('and_()', str(raised.exception))
+
+    def test_a_condition_may_read_an_alias_of_the_source(self):
+        """An alias of a CTE is a CTE itself, of the query that reads the table the rules may not name."""
+        highest = "sqlalchemy.select(func.max(table.amount.table.alias('o').c.amount)).scalar_subquery()"
+        for include_once in (True, False):
+            with self.subTest(include_once=include_once):
+                _, query = self.apply(self.rules(f'table.amount == {highest}'), include_once=include_once)
+                self.assertIn('FROM source AS o', str(query))
 
     def test_empty_predicate_raises_without_include_once(self):
         """The silent half: `.where(and_())` compiles away rather than failing."""

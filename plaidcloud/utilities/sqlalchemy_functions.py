@@ -907,23 +907,15 @@ with warnings.catch_warnings():
         inherit_cache = False  # the rendering reads the field's value
 
 
-_EXTRACT_FIELD = re.compile(r'[A-Za-z_]+')
-
-
-def _extract_field_name(field: BindParameter) -> str:
-    """The field of an EXTRACT, which is written into the SQL as a bare word and so can be nothing else."""
-    name = field.effective_value
-    if not (isinstance(name, str) and _EXTRACT_FIELD.fullmatch(name)):
-        raise CompileError(f'extract({name!r}, ...): the field has to be a single word, such as year')
-    return name
-
-
 # This one should work with databend, assuming timestamp types are the same
 @compiles(safe_extract)
 def compile_safe_extract(element: safe_extract, compiler: SQLCompiler, **kw: Any) -> str:
+    """The field is written into the SQL as a bare word, and so can be nothing else."""
     field, timestamp, *args = list(element.clauses)
 
-    field = _extract_field_name(field)
+    field = field.effective_value
+    if not (isinstance(field, str) and re.fullmatch(r'[A-Za-z_]+', field)):
+        raise CompileError(f'extract({field!r}, ...): the field has to be a single word, such as year')
     if not isinstance(timestamp.type, (sqlalchemy.TIMESTAMP, sqlalchemy.DateTime, sqlalchemy.Date, sqlalchemy.Interval, PlaidDate, PlaidTimestamp)):
         timestamp = func.to_timestamp(timestamp)
 
@@ -1678,11 +1670,21 @@ def compile_natural_sort_key(element, compiler, **kw):
         func.regexp_replace(padded, '[0-9]*([0-9]{%d})' % NATURAL_SORT_WIDTH, group, *extra), **kw)
 
 
+@compiles(UnaryExpression)
+def compile_unary(element: UnaryExpression, compiler: SQLCompiler, **kw: Any) -> str:
+    """SQLAlchemy writes the negative of -1 as `--1`, which starts a comment, and so does a driver that fills in the value of
+    a parameter itself."""
+    text = compiler.visit_unary(element, **kw)
+    if element.operator is operators.neg and (text.startswith('--') or isinstance(element.element, BindParameter)):
+        return f'- {text[1:]}'
+    return text
+
+
 @compiles(UnaryExpression, 'mssql')
-def compile_unary_mssql(element, compiler, **kw):
+def compile_unary_mssql(element: UnaryExpression, compiler: SQLCompiler, **kw: Any) -> str:
     if element.modifier in (operators.nulls_first_op, operators.nulls_last_op):
         raise CompileError('SQL Server has no NULLS FIRST/LAST in ORDER BY')
-    return compiler.visit_unary(element, **kw)
+    return compile_unary(element, compiler, **kw)
 
 
 class safe_ltrim(GenericFunction):
@@ -1996,13 +1998,22 @@ def compile_safe_divide_snowflake(element, compiler, **kw):
 
 DATE_ADD_UNITS = ['years', 'months', 'weeks', 'days', 'hours', 'minutes', 'seconds']
 
+
+def sql_it_stands_for(value: Any) -> Any:
+    """The SQL that SQLAlchemy writes for a value which is not SQL itself, as a column's comparator or the columns of a table
+    are not. Any other value, and any class, is returned as it is."""
+    while not isinstance(value, (ClauseElement, type)) and hasattr(value, '__clause_element__'):
+        value = value.__clause_element__()
+    return value
+
+
 class sql_date_add(GenericFunction):
     name = 'date_add'
     inherit_cache = False  # `additions` is not among the clauses, so no cache key holds it
 
-    def __init__(self, *clauses, **kwargs):
+    def __init__(self, *clauses: Any, **kwargs: Any) -> None:
         self.additions = {
-            unit: kwargs.get(unit, 0)
+            unit: sql_it_stands_for(kwargs.get(unit, 0))
             for unit in DATE_ADD_UNITS
         }
 

@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Iterator
 from copy import deepcopy
 from functools import cached_property
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import sqlalchemy
@@ -22,7 +23,7 @@ from toolz.dicttoolz import assoc, merge, valfilter
 from toolz.functoolz import compose, curry, juxt
 from toolz.functoolz import identity as ident
 
-from plaidcloud.utilities import sqlalchemy_functions as sf  # noqa: F401 - importing it creates the SQL functions
+from plaidcloud.utilities import sqlalchemy_functions as sf
 from plaidcloud.utilities.frame_join_multi_validator import TYPE_AGNOSTIC_AGGS
 from plaidcloud.utilities.stringtransforms import apply_variables
 
@@ -115,6 +116,8 @@ _ALLOWED_SQLALCHEMY_ATTRS = frozenset({
     # _RAW_SQL_METHODS below, so it cannot re-introduce a text()-style vector.
     'select',
 })
+#: What an expression is given as `sqlalchemy`: these attributes and nothing else, by whatever route it reads them.
+_ALLOWED_SQLALCHEMY = SimpleNamespace(**{name: getattr(sqlalchemy, name) for name in _ALLOWED_SQLALCHEMY_ATTRS})
 _FORMAT_METHODS = frozenset({'format', 'format_map'})
 # Statement methods that splice a raw, unparsed string literally into the
 # compiled SQL — the same raw-SQL injection primitive as text(). They live on
@@ -358,6 +361,12 @@ def _underscore_columns_by_alias(safe_dict):
     }
 
 
+def _supplies_columns(safe_dict: dict[str, Any] | None) -> bool:
+    """Whether an expression is evaluated over the columns of a query. The pandas steps of plaid check theirs here too, and
+    supply frames, whose `add` and `pop` change no query. Without a context to look in, it may be."""
+    return safe_dict is None or any(isinstance(value, sqlalchemy.sql.base.ColumnCollection) for value in safe_dict.values())
+
+
 def _assert_safe_expression(source, safe_dict=None):
     """Reject a Python expression string that could escape the eval sandbox.
 
@@ -460,7 +469,7 @@ def _assert_safe_expression(source, safe_dict=None):
             # Directly off a name it is a column (`table.sort`), and off func a
             # SQL function; the collection behind `table` refuses changes itself.
             if (node.attr in _CHANGING_METHODS and not isinstance(node.value, ast.Name)
-                    and _attr_root_name(node) != 'func'):
+                    and _attr_root_name(node) != 'func' and _supplies_columns(safe_dict)):
                 raise SQLExpressionError(
                     f'Error in expression:\n    {source}\nAccess to attribute {node.attr!r} is not permitted.')
             # A sqlalchemy-rooted chain otherwise reaches os/subprocess via
@@ -500,63 +509,70 @@ def _holds_a_statement(sql: str) -> bool:
 
 
 class _SuppliedColumns:
-    """The columns an eval context gives an expression, with the tables and types they bring. The step built them, not
-    the author of the expression, so they are not checked."""
+    """The columns an eval context gives an expression, with the tables they are columns of and the queries those tables
+    stand for. The step built them, not the author of the expression, so they are not checked."""
 
     def __init__(self, context: dict[str, Any]) -> None:
         self._collections = [value for value in context.values() if isinstance(value, sqlalchemy.sql.base.ColumnCollection)]
 
     @cached_property
-    def _tables(self) -> set[sqlalchemy.FromClause]:
-        return {column.table for columns in self._collections for column in columns
-                if isinstance(getattr(column, 'table', None), sqlalchemy.FromClause)}
-
-    @cached_property
-    def _type_ids(self) -> set[int]:
-        return {id(column.type) for columns in self._collections for column in columns}
+    def _source_ids(self) -> set[int]:
+        """The tables and their queries. An alias of a CTE is another CTE of the same query, and not an alias of the first."""
+        tables = [column.table for columns in self._collections for column in columns
+                  if isinstance(getattr(column, 'table', None), sqlalchemy.FromClause)]
+        queries = [table.element for table in tables if isinstance(table, sqlalchemy.sql.selectable.AliasedReturnsRows)]
+        return {id(source) for source in (*tables, *queries)}
 
     def __contains__(self, element: sqlalchemy.sql.ClauseElement) -> bool:
-        if isinstance(element, sqlalchemy.FromClause):
-            return element in self._tables
-        return isinstance(element, sqlalchemy.ColumnElement) and any(
-            columns.contains_column(element) for columns in self._collections)
+        if isinstance(element, sqlalchemy.ColumnElement):
+            return any(columns.contains_column(element) for columns in self._collections)
+        return id(element) in self._source_ids
 
-    def brings_type(self, value_type: sqlalchemy.types.TypeEngine) -> bool:
-        return id(value_type) in self._type_ids
+
+def _sql_within(value: object) -> Iterator[sqlalchemy.sql.ClauseElement]:
+    value = sf.sql_it_stands_for(value)
+    if isinstance(value, sqlalchemy.sql.ClauseElement):
+        yield value
+    elif isinstance(value, (tuple, list, set, frozenset, dict)):
+        for item in (*value, *value.values()) if isinstance(value, dict) else value:
+            yield from _sql_within(item)
 
 
 def _elements_added_by(result: sqlalchemy.sql.ClauseElement, supplied: _SuppliedColumns) -> Iterator[sqlalchemy.sql.ClauseElement]:
     """Every element an expression adds to the query, stopping at what it was supplied with.
 
     `visitors.iterate` takes a column for a leaf, but the subquery, CTE or function it is a column of is written into
-    the FROM, so this goes on from a column to its table. `visited` holds the elements themselves because one that was
-    freed could give its hash to the next.
+    the FROM, and an element may be written from SQL that it holds and does not count among its children. So this goes on
+    to everything an element holds. `visited` holds the elements themselves because one that was freed could give its id
+    to the next.
     """
     visited = {}
     waiting = [result]
     while waiting:
         element = waiting.pop()
-        if hash(element) in visited or element in supplied:
+        if id(element) in visited or element in supplied:
             continue
-        visited[hash(element)] = element
+        visited[id(element)] = element
         yield element
         waiting.extend(element.get_children())
-        table = getattr(element, 'table', None)
-        if isinstance(table, sqlalchemy.FromClause):
-            waiting.append(table)
+        waiting.extend(_sql_within([*vars(element).values(), getattr(element, 'table', None)]))
+
+
+def _unquoted_text_reason(text: str, description: str) -> str | None:
+    """Why text is refused that is written into the SQL as it stands."""
+    unquoted = _QUOTED.sub(' ? ', text)
+    if _UNREADABLE_QUOTING.search(unquoted) or re.search(r"""\\['"`]""", text):
+        return (f'{description} has quotes that cannot be checked. Close each one, write a quote '
+                'inside quoted text as two, and do not put a backslash before a quote or use $$ or $tag$.')
+    if _holds_a_statement(unquoted):
+        return f'{description} may not contain a statement or subquery.'
+    return None
 
 
 def _literal_column_reason(element: sqlalchemy.sql.ClauseElement) -> str | None:
     if not (isinstance(element, sqlalchemy.sql.elements.ColumnClause) and element.is_literal):
         return None
-    text = str(element.name)
-    unquoted = _QUOTED.sub(' ? ', text)
-    if _UNREADABLE_QUOTING.search(unquoted) or re.search(r"""\\['"`]""", text):
-        return (f'literal_column({text!r}) has quotes that cannot be checked. Close each one, write a quote '
-                'inside quoted text as two, and do not put a backslash before a quote or use $$ or $tag$.')
-    if _holds_a_statement(unquoted):
-        return f'literal_column({text!r}) may not contain a statement or subquery.'
-    return None
+    return _unquoted_text_reason(str(element.name), f'literal_column({str(element.name)!r})')
 
 
 def _operator_reason(element: sqlalchemy.sql.ClauseElement) -> str | None:
@@ -595,40 +611,85 @@ def _outside_source_reason(element: sqlalchemy.sql.ClauseElement) -> str | None:
     return None
 
 
-def _refused_type_parameters(value_type: sqlalchemy.types.TypeEngine) -> Iterator[object]:
-    """The parameters of a type, and of any type inside it, that are neither a number nor a single name. A CAST writes
-    them into SQL as they are, so `String('10)) || ...')` would close the CAST and go on."""
-    if isinstance(value_type, sqlalchemy.types.SchemaType):
-        return
-    parameters = [value for name, value in vars(value_type).items() if not name.startswith('_') and name not in _TYPE_BOOKKEEPING]
-    for parameter in (*parameters, *value_type._variant_mapping.values()):
-        if isinstance(parameter, sqlalchemy.types.TypeEngine):
-            yield from _refused_type_parameters(parameter)
-        elif not (parameter is None or isinstance(parameter, (int, float))
-                  or (isinstance(parameter, str) and _PLAIN_TYPE_PARAMETER.fullmatch(parameter))):
-            yield parameter
+def _types_within(value_type: sqlalchemy.types.TypeEngine) -> Iterator[sqlalchemy.types.TypeEngine]:
+    """A type, and any type inside it or standing in for it on one engine."""
+    yield value_type
+    for held in (*vars(value_type).values(), *value_type._variant_mapping.values()):
+        if isinstance(held, sqlalchemy.types.TypeEngine):
+            yield from _types_within(held)
 
 
-def _type_reason(element: sqlalchemy.sql.ClauseElement, supplied: _SuppliedColumns) -> str | None:
+def _type_parameters(value_type: sqlalchemy.types.TypeEngine) -> Iterator[object]:
+    """The parameters of a type and of the types within it. Those of a BOOLEAN or an ENUM itself describe a constraint, and
+    are not written where a type is used."""
+    for each_type in _types_within(value_type):
+        if not isinstance(each_type, sqlalchemy.types.SchemaType):
+            yield from (value for name, value in vars(each_type).items() if not (
+                name.startswith('_') or name in _TYPE_BOOKKEEPING or isinstance(value, sqlalchemy.types.TypeEngine)))
+
+
+def _is_plain_type_parameter(parameter: object) -> bool:
+    return parameter is None or isinstance(parameter, (int, float)) or (
+        isinstance(parameter, str) and _PLAIN_TYPE_PARAMETER.fullmatch(parameter) is not None)
+
+
+def _type_reason(element: sqlalchemy.sql.ClauseElement) -> str | None:
+    """Why an element is refused for its type or collation. A CAST writes the parameters of a type into SQL as they are, so
+    `String('10)) || ...')` would close the CAST and go on."""
+    parameters = [element.collation] if isinstance(element, sqlalchemy.sql.elements.CollationClause) else []
     value_type = getattr(element, 'type', None)
-    if not isinstance(value_type, sqlalchemy.types.TypeEngine):
-        return None
-    refused = next(_refused_type_parameters(value_type), None)
-    if refused is None or supplied.brings_type(value_type):
-        return None
-    return f'{str(refused)!r} is not a length, precision, scale or collation. Give a number or a single name.'
+    if isinstance(value_type, sqlalchemy.types.TypeEngine):
+        parameters.extend(_type_parameters(value_type))
+    for parameter in parameters:
+        if not _is_plain_type_parameter(parameter):
+            return f'{str(parameter)!r} is not a length, precision, scale or collation. Give a number or a single name.'
+    return None
 
 
-def _raw_sql_reason(result: object, context: dict[str, Any]) -> str | None:
+def _values_within(value: object) -> Iterator[object]:
+    if isinstance(value, (tuple, list, set, frozenset)):
+        for item in value:
+            yield from _values_within(item)
+    else:
+        yield value
+
+
+def _number_or_date_reason(value: object, value_type: sqlalchemy.types.TypeEngine) -> str | None:
+    """Why a value is refused as a number or a date. A query that is written out with its values in it, as an export is, has
+    the text of a number in it as it stands, and on StarRocks that of a date between quotes that the text itself can close.
+    Text that is no number, as in a `like('%5%')`, is a number here too when the column compared with it is one."""
+    affinities = {each_type._type_affinity for each_type in _types_within(value_type)}
+    as_number = any(issubclass(affinity, (sqlalchemy.Numeric, sqlalchemy.Float)) for affinity in affinities)
+    as_date = any(issubclass(affinity, sqlalchemy.Date) for affinity in affinities)
+    for text in map(str, _values_within(value)):
+        if as_number and (reason := _unquoted_text_reason(text, f'The number {text!r}')):
+            return reason
+        if as_date and ("'" in text or '\\' in text):
+            return f'The date {text!r} may not contain a quote or a backslash.'
+    return None
+
+
+def _bound_value_reason(element: sqlalchemy.sql.ClauseElement) -> str | None:
+    if not isinstance(element, sqlalchemy.BindParameter):
+        return None
+    return _number_or_date_reason(element.effective_value, element.type)
+
+
+def _raw_sql_reason(
+    result: object, context: dict[str, Any],
+    value_type: sqlalchemy.types.TypeEngine | type[sqlalchemy.types.TypeEngine] | None = None,
+) -> str | None:
     """Why an evaluated expression is refused for the SQL it writes, when it is: `_assert_safe_expression` checks names,
     never the strings handed to them or the tables reached through them. The text of a `literal_column` or `.op()` is
-    searched for words and not parsed. `context` is what the expression was evaluated with."""
+    searched for words and not parsed. `context` is what the expression was evaluated with, and `value_type` the type the
+    caller binds a bare result as."""
+    result = sf.sql_it_stands_for(result)
     if not isinstance(result, sqlalchemy.sql.ClauseElement):
-        return None
+        return None if value_type is None else _number_or_date_reason(result, sqlalchemy.types.to_instance(value_type))
     supplied = _SuppliedColumns(context)
     for element in _elements_added_by(result, supplied):
         reason = (_literal_column_reason(element) or _operator_reason(element) or _outside_source_reason(element)
-                  or _type_reason(element, supplied))
+                  or _type_reason(element) or _bound_value_reason(element))
         if reason:
             return reason
     return None
@@ -673,6 +734,7 @@ def several_values_reason(result: object, value_type: sqlalchemy.types.TypeEngin
     if isinstance(result, list):
         return ('This expression is a list of values, but a column or filter needs a single value. Square brackets '
                 'make a list; to match a column against any of several values, use .in_([...]) on the column.')
+    result = sf.sql_it_stands_for(result)
     if not isinstance(result, sqlalchemy.sql.ClauseElement):
         return None
     for node in visitors.iterate(result):
@@ -711,7 +773,7 @@ def eval_expression(expression: str, variables: dict | None, tables: list[sqlalc
             + '    {}\n'.format(expression)
             + message
         )
-    if reason := _raw_sql_reason(result, safe_dict) or several_values_reason(result, value_type):
+    if reason := _raw_sql_reason(result, safe_dict, value_type) or several_values_reason(result, value_type):
         raise SQLExpressionError(f'Error in expression:\n    {expression}\n{reason}')
     return result
 
@@ -912,12 +974,15 @@ def _constant_literal(
     Only a string has variables applied. It is bound as the column's type, except that a boolean column takes only
     `true` or `false`, bound as that boolean, and a date, timestamp or time stays text, which most dialects cannot render
     as a literal of those types. An interval keeps its type, because StarRocks and Snowflake store one as a datetime, which its text
-    is not.
+    is not. A number or a date is refused if its text could be read as SQL.
     """
     if not isinstance(constant, str):
         return sqlalchemy.literal(constant)
     text = constant if disable_variables else apply_variables(constant, variables)
-    affinity = sqlalchemy.types.to_instance(column_type)._type_affinity
+    column_type = sqlalchemy.types.to_instance(column_type)
+    if reason := _number_or_date_reason(text, column_type):
+        raise SQLExpressionError(f'The constant for column {column_name!r} cannot be used: {reason}')
+    affinity = column_type._type_affinity
     if issubclass(affinity, (sqlalchemy.Date, sqlalchemy.DateTime, sqlalchemy.Time)):
         return sqlalchemy.literal(text)
     if not issubclass(affinity, sqlalchemy.Boolean):
@@ -1284,7 +1349,7 @@ def get_safe_dict(tables: list[sqlalchemy.Table], extra_keys: dict|None = None, 
         raise SQLExpressionError(f'Could not run get_column: column {repr(col)} does not exist.')
 
     default_keys = {
-        'sqlalchemy': sqlalchemy,
+        'sqlalchemy': _ALLOWED_SQLALCHEMY,
         'and_': sqlalchemy.and_,
         'or_': sqlalchemy.or_,
         'not_': sqlalchemy.not_,
@@ -2177,7 +2242,7 @@ def import_data_query(
                 tc,
                 'expression',
                 tc.get('expression')
-                or f"""func.import_col(get_column(table, {repr(tc['source'])}), {repr(tc['dtype'])}, {(date_format or '')!r}, {bool(trailing_negatives)})""",
+                or f"""func.import_col(get_column(table, {repr(tc['source'])}), {repr(tc['dtype'])}, {(date_format or '')!r}, {str(trailing_negatives).lower() in ('true', '1')})""",
             )
 
         def add_magic_column_source(tc):
