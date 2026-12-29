@@ -753,6 +753,7 @@ class TestReachPastTheStep(unittest.TestCase):
             f"sqlalchemy.select({RAW_COLUMN}.label('x')).subquery().c",
         ):
             self._assert_refused(expression, 'may not contain a statement or subquery')
+        self._assert_refused('func.coalesce((1, 2), 3).comparator', 'list of values where a single value is needed')
         for expression in ('table', 'table.a.comparator', 'table.a.type.comparator_factory'):
             self._assert_accepted(expression)
 
@@ -774,22 +775,18 @@ class TestReachPastTheStep(unittest.TestCase):
                     self.assertNotRegex(parameterised, '-[-%:$?]', 'a driver may write the value itself')
 
     def test_another_table_is_refused(self):
-        for method in ('to_metadata', 'tometadata'):
-            other = f"table.a.table.{method}(table.a.table.metadata, schema='other', name='vault')"
-            for expression in (
-                f"{other}.c.a",
-                f"sqlalchemy.select(func.max({other}.c.a)).scalar_subquery()",
-                f"sqlalchemy.select(func.count()).select_from({other}).scalar_subquery()",
-                f"sqlalchemy.select(func.count()).select_from({other}.alias('v')).scalar_subquery()",
-            ):
-                self._assert_refused(expression, "'vault' is not one of them")
-
-    def test_a_table_the_step_does_not_use_is_refused_though_its_metadata_holds_it(self):
-        table = _table()
+        table, other = _table(), "table.a.table.metadata.tables['anlz.vault']"
         sqlalchemy.Table('vault', table.metadata, sqlalchemy.Column('a', sqlalchemy.INTEGER), schema='anlz')
-        for evaluate in (se.eval_expression, se.eval_rule):
-            with self.subTest(evaluate=evaluate.__name__), self.assertRaisesRegex(se.SQLExpressionError, "'vault' is not one of them"):
-                evaluate("table.a.table.metadata.tables['anlz.vault'].c.a", {}, [table])
+        for expression in (
+            f"{other}.c.a",
+            f"sqlalchemy.select(func.max({other}.c.a)).scalar_subquery()",
+            f"sqlalchemy.select(func.count()).select_from({other}).scalar_subquery()",
+            f"sqlalchemy.select(func.count()).select_from({other}.alias('v')).scalar_subquery()",
+        ):
+            for evaluate in (se.eval_expression, se.eval_rule):
+                with self.subTest(expression=expression, evaluate=evaluate.__name__):
+                    with self.assertRaisesRegex(se.SQLExpressionError, "'vault' is not one of them"):
+                        evaluate(expression, {}, [table])
 
     def test_the_rows_of_a_function_are_refused(self):
         for expression in (
@@ -857,22 +854,45 @@ class TestReachPastTheStep(unittest.TestCase):
         for value_type in (variant, f'sqlalchemy.ARRAY({variant})', several_engines):
             self._assert_refused(f'cast(table.a, {value_type})', 'is not a length, precision, scale or collation')
 
-    def test_sql_in_the_text_of_a_number_or_date_is_refused(self):
-        """Both are written into the SQL as they stand when a query is written out with its values."""
-        for value_type, text in (
-            ('date', f"1') || {SUBQUERY} || ('"), ('sqlalchemy.Date', '\\'), ("text().with_variant(date(), 'starrocks')", "'"),
-            ('numeric', f'1 || {SUBQUERY}'), ('sqlalchemy.Float', SUBQUERY), ('currency', "'"), ('numeric(10, 2)', '1--'),
-            ("text().with_variant(numeric(), 'databend')", '1/*'), ('sqlalchemy.ARRAY(numeric())', SUBQUERY),
-        ):
+    def test_sql_in_the_text_of_a_date_is_refused(self):
+        """It is written into the SQL as it stands on StarRocks, when a query is written out with its values."""
+        text = f"1') || {SUBQUERY} || ('"
+        for value_type, text in (('date', text), ('sqlalchemy.Date', '\\'), ("text().with_variant(date(), 'starrocks')", "'")):
             for expression in (f'cast({text!r}, {value_type})', f'v({text!r}, {value_type})',
-                               f'table.a.in_([sqlalchemy.type_coerce({text!r}, {value_type})])'):
-                self._assert_refused(expression, 'The (number|date) .* (may not contain|has quotes)')
-        self._assert_refused(f'v([1, [{SUBQUERY!r}]], sqlalchemy.ARRAY(numeric()))', 'The number .* may not contain')
+                               f'table.a.in_([sqlalchemy.type_coerce({text!r}, {value_type})])',
+                               f'sqlalchemy.type_coerce(v({text!r}), {value_type})',
+                               f'sqlalchemy.type_coerce(v({text!r}), {value_type}).comparator',
+                               f'cast(sqlalchemy.type_coerce(v({text!r}), {value_type}), text)',
+                               f'func.date_add(table.a, days=sqlalchemy.type_coerce(v({text!r}), {value_type}))'):
+                self._assert_refused(expression, 'The date .* may not contain')
+        for expression in (
+            f'v([{text!r}], sqlalchemy.ARRAY(date()))',
+            f"v(['2026-01-31', [{SUBQUERY!r}]], sqlalchemy.ARRAY(date()))",
+            f'v([[{SUBQUERY!r}]], sqlalchemy.ARRAY(date(), dimensions=1))',
+            f"v([{SUBQUERY!r}], sqlalchemy.ARRAY(text()).with_variant(date(), 'starrocks'))",
+            f'cast(table.a, date).in_([[{SUBQUERY!r}]])',
+            f'cast(table.a, date).in_([None, ({SUBQUERY!r}, 1)])',
+        ):
+            self._assert_refused(expression, 'The date .* may not contain')
+        for expression in ("v(['2026-01-31', None], sqlalchemy.ARRAY(date()))", "cast(table.a, date).in_([None, '2026-01-31'])"):
+            self._assert_accepted(expression)
 
-    def test_a_column_of_numbers_or_dates_is_still_compared_with_other_text(self):
+    def test_sql_in_the_text_of_a_number_is_never_written_out(self):
+        for value_type in ('numeric', 'numeric(10, 2)', 'sqlalchemy.Float', 'currency', "text().with_variant(numeric(), 'starrocks')"):
+            expression = se.eval_expression(f"v('1 || {SUBQUERY}', {value_type})", {}, [_table()])
+            for name in ('starrocks', 'databend', 'snowflake', 'databricks', 'postgresql'):
+                with self.subTest(value_type=value_type, dialect=name):
+                    try:
+                        sql = str(expression.compile(dialect=sqlalchemy.dialects.registry.load(name)(), compile_kwargs={'literal_binds': True}))
+                    except sqlalchemy.exc.CompileError:
+                        continue
+                    self.assertEqual(f"'1 || {SUBQUERY}'", sql)
+
+    def test_a_column_of_numbers_or_dates_is_still_used_with_other_text(self):
         for dtype in ('numeric', 'currency', 'date', 'double'):
             table = se.get_table_rep('t', [{'source': 'c', 'dtype': dtype}], 'anlz')
-            for expression in ("table.c.like('%5%')", "table.c.in_(['N/A', '1,000.50', '(5)', '$5'])", "table.c == 'Not known'"):
+            for expression in ("table.c.like('%5%')", "table.c.in_(['N/A', '1,000.50', '(5)', '$5'])", "table.c == 'Not known'",
+                               "table.c == 'GL#'", "table.c.concat(' # ')", "table.c.concat('; ')", "table.c.concat(' from ')"):
                 for evaluate in (se.eval_expression, se.eval_rule):
                     with self.subTest(dtype=dtype, expression=expression, evaluate=evaluate.__name__):
                         evaluate(expression, {}, [table])
@@ -889,11 +909,19 @@ class TestReachPastTheStep(unittest.TestCase):
             self._assert_accepted(expression)
 
     def test_a_bare_result_is_checked_as_the_type_it_is_bound_as(self):
-        for value_type, text in ((sqlalchemy.Numeric(38, 10), SUBQUERY), (sqlalchemy.Date, f"1') || {SUBQUERY} || ('")):
-            with self.assertRaisesRegex(se.SQLExpressionError, 'The (number|date) .* may not contain'):
-                se.eval_expression(repr(text), {}, [_table()], value_type=value_type)
-            self.assertEqual(text, se.eval_expression(repr(text), {}, [_table()], value_type=sqlalchemy.Text))
-        self.assertEqual('12.5', se.eval_expression("'12.5'", {}, [_table()], value_type=sqlalchemy.Numeric))
+        text = f"1') || {SUBQUERY} || ('"
+        with self.assertRaisesRegex(se.SQLExpressionError, 'The date .* may not contain'):
+            se.eval_expression(repr(text), {}, [_table()], value_type=sqlalchemy.Date)
+        self.assertEqual(text, se.eval_expression(repr(text), {}, [_table()], value_type=sqlalchemy.Text))
+
+    def test_a_value_with_no_type_is_checked_as_the_type_it_is_given(self):
+        text = f"1') || {SUBQUERY} || ('"
+        expression = f'v({text!r}, func.f().type)'
+        with self.assertRaisesRegex(se.SQLExpressionError, 'The date .* may not contain'):
+            se.eval_expression(expression, {}, [_table()], value_type=sqlalchemy.Date)
+        with self.assertRaisesRegex(se.SQLExpressionError, 'The date .* may not contain'):
+            se.get_update_value({'source': 'd', 'expression': expression}, _table(), {'d': 'date'}, {})
+        self.assertEqual(text, se.eval_expression(expression, {}, [_table()], value_type=sqlalchemy.Text).value)
 
     def test_a_collation_is_a_single_name(self):
         for column in ('table.a', 'table._MajorAccountFlag', 'func.lower(table._MajorAccountFlag)'):
@@ -940,6 +968,27 @@ class TestReachPastTheStep(unittest.TestCase):
         for expression in ('result.total > 100', "result.day == '2026-01-01'", 'and_(result.total > 1, func.length(result.day) == 10)'):
             self._assert_accepted(expression, extra_keys={'result': _output_columns()})
 
+    def test_what_later_tables_are_created_with_is_not_changed(self):
+        def created():
+            return {name: str(sqlalchemy.schema.CreateTable(_table()).compile(dialect=sqlalchemy.dialects.registry.load(name)()))
+                    for name in ('postgresql', 'greenplum', 'starrocks')}
+
+        before, option = created(), f'RANGE (x)) AS {SUBQUERY} --'
+        for owner in ('table.a.table', 'table.a', 'table.a.table.primary_key'):
+            for dialect, argument in (('postgresql', 'partition_by'), ('greenplum', 'distributed_by'), ('starrocks', 'comment')):
+                self._assert_refused(f'[table.a, {owner}.argument_for({dialect!r}, {argument!r}, {option!r})][0]', 'argument_for')
+        self.assertEqual(before, created())
+        with self.assertRaisesRegex(se.SQLExpressionError, 'argument_for'):
+            se._assert_safe_expression("sqlalchemy.select(1).argument_for('starrocks', 'x', 1)", {'table': object()})
+
+    def test_the_tables_of_the_step_are_not_changed(self):
+        for method in ("add_is_dependent_on(table.a.table)", "to_metadata(table.a.table.metadata, 'other')",
+                       "tometadata(table.a.table.metadata, 'other')"):
+            table = _table()
+            with self.subTest(method=method), self.assertRaisesRegex(se.SQLExpressionError, 'is not permitted'):
+                se.eval_expression(f'[table.a, table.a.table.{method}][0]', {}, [table])
+            self.assertEqual([table], list(table.metadata.tables.values()))
+
     def test_a_frame_may_be_changed_as_no_query_is_behind_it(self):
         for expression in ('table.a.add(table.b, fill_value=0) > 1', "row['s'].split(',').pop()"):
             with self.subTest(expression=expression):
@@ -979,6 +1028,9 @@ class TestImportSettings(unittest.TestCase):
             with self.subTest(given=given):
                 self.assertEqual(self._import_sql(trailing_negatives=meant), self._import_sql(trailing_negatives=given))
 
+    def test_no_date_format_is_an_empty_one(self):
+        self.assertEqual(str(self._import_sql(date_format='')), str(self._import_sql(date_format=None)))
+
     def test_a_date_format_with_a_quote_is_read_as_written(self):
         self.assertIn("DD 'of' MM", str(self._import_sql(date_format="DD 'of' MM")))
 
@@ -1014,6 +1066,8 @@ class TestSeveralValues(unittest.TestCase):
             "func.coalesce(get_column(table, 'a'), ('EU', 'US'))",
             "case((get_column(table, 'a') == 1, ('EU', 'US')), else_='x')",
             "get_column(table, 'a').like(('EU', 'US'))",
+            "func.date_add(get_column(table, 'a'), days=func.foo((1, 2)))",
+            "func.date_add(get_column(table, 'a'), days=func.foo((1, 2)).comparator)",
         ):
             with self.subTest(expression=expression):
                 self.assertIn('Check the brackets and commas', self._refusal(expression))

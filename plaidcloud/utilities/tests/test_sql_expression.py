@@ -829,15 +829,24 @@ class TestGetFromClause(TestSQLExpression):
             'SELECT CAST(5 AS TEXT) AS "TargetColumn"',
         )
 
-    def test_sql_in_the_text_of_a_number_or_date_is_refused_as_a_constant(self):
-        for dtype, constant in (('numeric', '1 || (SELECT 1)'), ('date', "1') || (SELECT 1) || ('"), ('numeric', '{amount}')):
-            column = {'constant': constant, 'target': 'TargetColumn', 'source': 'TargetColumn', 'dtype': dtype}
-            variables = {'amount': '(SELECT 1)'}
-            with self.subTest(dtype=dtype, constant=constant):
-                with self.assertRaisesRegex(se.SQLExpressionError, "constant for column 'TargetColumn' .* may not contain"):
-                    se.get_from_clause([self.table], column, self.source_column_configs, variables=variables)
-                with self.assertRaisesRegex(se.SQLExpressionError, "constant for column 'TargetColumn' .* may not contain"):
-                    se.get_update_value(column, self.table, {'TargetColumn': dtype}, variables)
+    def test_sql_in_a_constant_is_text_or_is_refused(self):
+        def written_out(value):
+            dialect = sqlalchemy.dialects.registry.load('starrocks')()
+            return str(sqlalchemy.select(value).compile(dialect=dialect, compile_kwargs={'literal_binds': True}))
+
+        def column(dtype, constant):
+            return {'constant': constant, 'target': 'TargetColumn', 'source': 'TargetColumn', 'dtype': dtype}
+
+        date = column('date', "1') || (SELECT 1) || ('")
+        self.assertIn("'1'') || (SELECT 1) || ('", written_out(se.get_from_clause([self.table], date, self.source_column_configs)))
+        with self.assertRaisesRegex(se.SQLExpressionError, "constant for column 'TargetColumn' .* may not contain a quote"):
+            se.get_update_value(date, self.table, {'TargetColumn': 'date'}, {})
+        for constant in ('1 || (SELECT 1)', '{amount}'):
+            number, variables = column('numeric', constant), {'amount': '(SELECT 1)'}
+            for value in (se.get_from_clause([self.table], number, self.source_column_configs, variables=variables),
+                          se.get_update_value(number, self.table, {'TargetColumn': 'numeric'}, variables)[1]):
+                with self.subTest(constant=constant, value=str(value)), self.assertRaises(sqlalchemy.exc.CompileError):
+                    written_out(value)
 
     def test_boolean_constant(self):
         self.assertEquivalent(
