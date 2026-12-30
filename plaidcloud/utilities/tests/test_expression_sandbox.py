@@ -9,8 +9,10 @@ fix: the pinned ``__builtins__`` and the static ``_assert_safe_expression``
 guard — and, just as importantly, that legitimate SQL expressions still pass.
 """
 import unittest
+from unittest import mock
 
 import sqlalchemy
+from plaidcloud.rpc.type_conversion import DTYPES
 
 from plaidcloud.utilities import sql_expression as se
 
@@ -551,6 +553,11 @@ class TestExpressionSandboxFunctionsAndKeywords(unittest.TestCase):
         self.assertIsNot(self.safe['func'], sqlalchemy.func)
         self.assertIsNot(self.safe['func'], se.get_safe_dict([_table()])['func'])
 
+    def test_sqlalchemy_has_the_allowed_attributes_and_no_others(self):
+        self.assertEqual(se._ALLOWED_SQLALCHEMY_ATTRS, vars(self.safe['sqlalchemy']).keys())
+        for name in se._ALLOWED_SQLALCHEMY_ATTRS:
+            self.assertIs(getattr(sqlalchemy, name), getattr(self.safe['sqlalchemy'], name))
+
     def test_attributes_of_func_itself_are_refused(self):
         self.assertIn('opts', se._FUNCTION_GENERATOR_ATTRS)
         for name in se._FUNCTION_GENERATOR_ATTRS:
@@ -692,6 +699,342 @@ class TestRawSqlSplice(unittest.TestCase):
                 self._eval(expression)
 
 
+SUBQUERY = '(SELECT secret FROM vault)'
+RAW_COLUMN = f"sqlalchemy.literal_column('{SUBQUERY}')"
+
+
+def _output_columns():
+    """The columns of a step's own query, as `apply_output_filter` supplies them under `result`."""
+    table = _table()
+    return sqlalchemy.select(
+        sqlalchemy.func.coalesce(table.c.a, 1).label('total'),
+        sqlalchemy.case((table.c.a == 1, 2), else_=3).label('band'),
+        sqlalchemy.literal_column('(SELECT max(day) FROM calendar)').label('day'),
+    ).where(sqlalchemy.and_(table.c.a == 1, table.c.b < 5)).subquery('result').columns
+
+
+class TestReachPastTheStep(unittest.TestCase):
+    """An expression reads the step's own tables, however it gets hold of another."""
+
+    def _assert_refused(self, expression, message, **context):
+        for evaluate in (se.eval_expression, se.eval_rule):
+            with self.subTest(expression=expression, evaluate=evaluate.__name__):
+                with self.assertRaisesRegex(se.SQLExpressionError, message):
+                    evaluate(expression, {}, [_table()], **context)
+
+    def _assert_accepted(self, expression, **context):
+        for evaluate in (se.eval_expression, se.eval_rule):
+            with self.subTest(expression=expression, evaluate=evaluate.__name__):
+                evaluate(expression, {}, [_table()], **context)
+
+    def test_raw_sql_behind_a_column_is_refused(self):
+        inner = f"sqlalchemy.select({RAW_COLUMN}.label('x'))"
+        for expression in (
+            f"{inner}.subquery().c.x",
+            f"{inner}.cte('q').c.x",
+            f"{inner}.subquery().alias('z').c.x",
+            f"{inner}.scalar_subquery()",
+            f"table.a.in_({inner})",
+            f"func.max({inner}.subquery().c.x) + 1",
+            f"sqlalchemy.select(table.a).join({inner}.subquery('j'), sqlalchemy.true()).scalar_subquery()",
+            f"sqlalchemy.select(table.a).add_cte({inner}.cte('q')).scalar_subquery()",
+            f"func.date_add(table.a, days={RAW_COLUMN})",
+            f"func.date_add(table.a, days={RAW_COLUMN}.comparator)",
+            f"func.date_add(table.a, months=table.a.type.comparator_factory({RAW_COLUMN}.comparator))",
+        ):
+            self._assert_refused(expression, 'may not contain a statement or subquery')
+        self._assert_refused(
+            f"sqlalchemy.select(table.a.op('+ {SUBQUERY} +')(1).label('x')).subquery().c.x", 'operator .* is not permitted')
+
+    def test_an_object_that_stands_for_sql_is_checked_as_that_sql(self):
+        for expression in (
+            f'{RAW_COLUMN}.comparator',
+            f'table.a.type.comparator_factory({RAW_COLUMN}.comparator)',
+            f"sqlalchemy.select({RAW_COLUMN}.label('x')).subquery().c",
+        ):
+            self._assert_refused(expression, 'may not contain a statement or subquery')
+        self._assert_refused('func.coalesce((1, 2), 3).comparator', 'list of values where a single value is needed')
+        for expression in ('table', 'table.a.comparator', 'table.a.type.comparator_factory'):
+            self._assert_accepted(expression)
+
+    def test_sql_given_where_a_name_belongs_is_refused(self):
+        for name in (RAW_COLUMN, f'table.a == {RAW_COLUMN}', f'{RAW_COLUMN}.comparator'):
+            self._assert_refused(f'func.foo().scalar_table_valued({name})', 'may not contain a statement or subquery')
+        self._assert_accepted("func.foo().scalar_table_valued('x')")
+
+    def test_a_negative_number_made_negative_starts_no_comment(self):
+        """All that follows a `--` on its line is a comment, and that can take in the quote that opens a text."""
+        for number in ('-value(-1)', "-value('-1', numeric)", "-sqlalchemy.literal_column('-1')", '-value(-1.5)'):
+            expression = se.eval_expression(f"case((table.a == {number}, 'x'), else_=func.coalesce({number}, 'y'))", {}, [_table()])
+            for name in ('postgresql', 'databend', 'starrocks', 'snowflake', 'mssql', 'databricks', 'duckdb'):
+                with self.subTest(number=number, dialect=name):
+                    sql = str(expression.compile(dialect=sqlalchemy.dialects.registry.load(name)(), compile_kwargs={'literal_binds': True}))
+                    self.assertNotIn('--', sql)
+                    self.assertEqual(2, sql.count('- -1'))
+                    parameterised = str(expression.compile(dialect=sqlalchemy.dialects.registry.load(name)()))
+                    self.assertNotRegex(parameterised, '-[-%:$?]', 'a driver may write the value itself')
+
+    def test_another_table_is_refused(self):
+        table, other = _table(), "table.a.table.metadata.tables['anlz.vault']"
+        sqlalchemy.Table('vault', table.metadata, sqlalchemy.Column('a', sqlalchemy.INTEGER), schema='anlz')
+        for expression in (
+            f"{other}.c.a",
+            f"sqlalchemy.select(func.max({other}.c.a)).scalar_subquery()",
+            f"sqlalchemy.select(func.count()).select_from({other}).scalar_subquery()",
+            f"sqlalchemy.select(func.count()).select_from({other}.alias('v')).scalar_subquery()",
+        ):
+            for evaluate in (se.eval_expression, se.eval_rule):
+                with self.subTest(expression=expression, evaluate=evaluate.__name__):
+                    with self.assertRaisesRegex(se.SQLExpressionError, "'vault' is not one of them"):
+                        evaluate(expression, {}, [table])
+
+    def test_the_rows_of_a_function_are_refused(self):
+        for expression in (
+            "func.read_files('s3://x').table_valued('x').c.x",
+            "sqlalchemy.select(func.read_files('s3://x').column_valued('q')).scalar_subquery()",
+            "sqlalchemy.select(func.count()).select_from(func.read_files('s3://x')).scalar_subquery()",
+            "sqlalchemy.select(func.count()).select_from(func.read_files('s3://x').alias('q')).scalar_subquery()",
+            "sqlalchemy.select(func.count()).select_from(func.read_files('s3://x').lateral('q')).scalar_subquery()",
+            "sqlalchemy.select(table.a).join(func.read_files('s3://x'), sqlalchemy.true()).scalar_subquery()",
+            "sqlalchemy.select(table.a).join(table.a.table.alias('z'), sqlalchemy.true())"
+            ".join(func.read_files('s3://x'), sqlalchemy.true()).scalar_subquery()",
+            "sqlalchemy.select(func.count()).select_from("
+            "table.a.table.join(func.read_files('s3://x'), sqlalchemy.true())).scalar_subquery()",
+            "sqlalchemy.select(table.a).join_from(func.read_files('s3://x'), table.a.table, sqlalchemy.true()).scalar_subquery()",
+            "sqlalchemy.select(table.a).outerjoin(func.read_files('s3://x'), sqlalchemy.true()).scalar_subquery()",
+            "sqlalchemy.select(table.a).union(sqlalchemy.select(func.count()).select_from(func.read_files('s3://x'))).scalar_subquery()",
+        ):
+            self._assert_refused(expression, 'not the rows a function returns')
+
+    def test_changing_rows_is_refused(self):
+        for change in ('delete()', 'insert().values(a=1)', 'update().values(a=1)'):
+            self._assert_refused(
+                f"table.a.table.{change}.returning(table.a.table.c.a).cte('x').c.a", 'may not insert, update or delete|not permitted')
+
+    def test_changing_the_query_that_was_supplied_is_refused(self):
+        function = 'result.total.table.element.selected_columns.total.element.clauses.clauses'
+        for expression in (
+            f"{function}.append({RAW_COLUMN})",
+            f"{function}.extend([{RAW_COLUMN}])",
+            f"{function}.insert(0, {RAW_COLUMN})",
+            f"result.band.table.element.selected_columns.band.element.whens.append((true, {RAW_COLUMN}))",
+            f"or_(result.total == 1, {function}.append({RAW_COLUMN}) == None)",
+        ):
+            columns = _output_columns()
+            before = str(sqlalchemy.select(*columns))
+            self._assert_refused(expression, 'Access to attribute .* is not permitted', extra_keys={'result': columns})
+            self.assertEqual(before, str(sqlalchemy.select(*columns)))
+
+    def test_sql_in_a_type_is_refused(self):
+        for value_type in (
+            f"sqlalchemy.String('10)) || {SUBQUERY} || CAST(1 AS VARCHAR(10')",
+            f"sqlalchemy.String(300, 'x\" ) || {SUBQUERY} || (\"')",
+            f"text('10)) || {SUBQUERY} || CAST(1 AS TEXT(10')",
+            f"numeric('10)) + {SUBQUERY} + CAST(1 AS NUMERIC(10')",
+            f"numeric(10, '2)) + {SUBQUERY} + CAST(1 AS NUMERIC(10')",
+            f"sqlalchemy.Float('10)) + {SUBQUERY} + CAST(1 AS FLOAT(10')",
+            f"sqlalchemy.ARRAY(sqlalchemy.String('10)) || {SUBQUERY}'))",
+            f"sqlalchemy.String(10).with_variant(sqlalchemy.String('10)) || {SUBQUERY}'), 'databend')",
+            "sqlalchemy.String('10--')",
+            "sqlalchemy.String('--')",
+            "sqlalchemy.String('10/*')",
+            "sqlalchemy.String(10, 'x--')",
+            "numeric(10, '2--')",
+            f"sqlalchemy.String({RAW_COLUMN})",
+            "sqlalchemy.String(['1', '2'])",
+        ):
+            for expression in (f"cast(table.a, {value_type})", f"func.cast(table.a, {value_type})",
+                               f"sqlalchemy.select(cast(table.a, {value_type}).label('x')).subquery().c.x"):
+                self._assert_refused(expression, 'is not a length, precision, scale or collation')
+
+    def test_sql_in_the_variant_of_a_boolean_is_refused(self):
+        variant = f"sqlalchemy.Boolean().with_variant(sqlalchemy.String('10)) || {SUBQUERY}'), 'databend')"
+        several_engines = (f"boolean().with_variant(text('10)) || {SUBQUERY} || CAST(1 AS TEXT(10'), "
+                           "'databend', 'starrocks', 'snowflake', 'greenplum')")
+        for value_type in (variant, f'sqlalchemy.ARRAY({variant})', several_engines):
+            self._assert_refused(f'cast(table.a, {value_type})', 'is not a length, precision, scale or collation')
+
+    def test_sql_in_the_text_of_a_date_is_refused(self):
+        """It is written into the SQL as it stands on StarRocks, when a query is written out with its values."""
+        text = f"1') || {SUBQUERY} || ('"
+        for value_type, text in (('date', text), ('sqlalchemy.Date', '\\'), ("text().with_variant(date(), 'starrocks')", "'")):
+            for expression in (f'cast({text!r}, {value_type})', f'v({text!r}, {value_type})',
+                               f'table.a.in_([sqlalchemy.type_coerce({text!r}, {value_type})])',
+                               f'sqlalchemy.type_coerce(v({text!r}), {value_type})',
+                               f'sqlalchemy.type_coerce(v({text!r}), {value_type}).comparator',
+                               f'cast(sqlalchemy.type_coerce(v({text!r}), {value_type}), text)',
+                               f'func.date_add(table.a, days=sqlalchemy.type_coerce(v({text!r}), {value_type}))'):
+                self._assert_refused(expression, 'The date .* may not contain')
+        for expression in (
+            f'v([{text!r}], sqlalchemy.ARRAY(date()))',
+            f"v(['2026-01-31', [{SUBQUERY!r}]], sqlalchemy.ARRAY(date()))",
+            f'v([[{SUBQUERY!r}]], sqlalchemy.ARRAY(date(), dimensions=1))',
+            f"v([{SUBQUERY!r}], sqlalchemy.ARRAY(text()).with_variant(date(), 'starrocks'))",
+            f'cast(table.a, date).in_([[{SUBQUERY!r}]])',
+            f'cast(table.a, date).in_([None, ({SUBQUERY!r}, 1)])',
+        ):
+            self._assert_refused(expression, 'The date .* may not contain')
+        for expression in ("v(['2026-01-31', None], sqlalchemy.ARRAY(date()))", "cast(table.a, date).in_([None, '2026-01-31'])"):
+            self._assert_accepted(expression)
+
+    def test_sql_in_the_text_of_a_number_is_never_written_out(self):
+        for value_type in ('numeric', 'numeric(10, 2)', 'sqlalchemy.Float', 'currency', "text().with_variant(numeric(), 'starrocks')"):
+            expression = se.eval_expression(f"v('1 || {SUBQUERY}', {value_type})", {}, [_table()])
+            for name in ('starrocks', 'databend', 'snowflake', 'databricks', 'postgresql'):
+                with self.subTest(value_type=value_type, dialect=name):
+                    try:
+                        sql = str(expression.compile(dialect=sqlalchemy.dialects.registry.load(name)(), compile_kwargs={'literal_binds': True}))
+                    except sqlalchemy.exc.CompileError:
+                        continue
+                    self.assertEqual(f"'1 || {SUBQUERY}'", sql)
+
+    def test_a_column_of_numbers_or_dates_is_still_used_with_other_text(self):
+        for dtype in ('numeric', 'currency', 'date', 'double'):
+            table = se.get_table_rep('t', [{'source': 'c', 'dtype': dtype}], 'anlz')
+            for expression in ("table.c.like('%5%')", "table.c.in_(['N/A', '1,000.50', '(5)', '$5'])", "table.c == 'Not known'",
+                               "table.c == 'GL#'", "table.c.concat(' # ')", "table.c.concat('; ')", "table.c.concat(' from ')"):
+                for evaluate in (se.eval_expression, se.eval_rule):
+                    with self.subTest(dtype=dtype, expression=expression, evaluate=evaluate.__name__):
+                        evaluate(expression, {}, [table])
+
+    def test_numbers_and_dates_given_as_text_pass(self):
+        for value_type, texts in (
+            ('numeric', ('12.50', ' -1e5 ', '+3', 'NaN', '', 'N/A')), ('Float', ('0.1',)), ('currency', ('10', '1,000.50')),
+            ('date', ('2026-01-31', '31/01/2026', 'Jan 31, 2026', '20260131', '2026-01-31T10:00:00+01:00', '')),
+            ('text', (SUBQUERY, "it's")), ('timestamp', ('2026-01-31 10:00:00',)),
+        ):
+            for text in texts:
+                self._assert_accepted(f'cast({text!r}, {value_type})')
+        for expression in ('cast(1, numeric)', 'cast(null, date)', 'v(null, numeric)', 'v([1, 2.5], sqlalchemy.ARRAY(numeric()))'):
+            self._assert_accepted(expression)
+
+    def test_a_bare_result_is_checked_as_the_type_it_is_bound_as(self):
+        text = f"1') || {SUBQUERY} || ('"
+        with self.assertRaisesRegex(se.SQLExpressionError, 'The date .* may not contain'):
+            se.eval_expression(repr(text), {}, [_table()], value_type=sqlalchemy.Date)
+        self.assertEqual(text, se.eval_expression(repr(text), {}, [_table()], value_type=sqlalchemy.Text))
+
+    def test_a_value_with_no_type_is_checked_as_the_type_it_is_given(self):
+        text = f"1') || {SUBQUERY} || ('"
+        expression = f'v({text!r}, func.f().type)'
+        with self.assertRaisesRegex(se.SQLExpressionError, 'The date .* may not contain'):
+            se.eval_expression(expression, {}, [_table()], value_type=sqlalchemy.Date)
+        with self.assertRaisesRegex(se.SQLExpressionError, 'The date .* may not contain'):
+            se.get_update_value({'source': 'd', 'expression': expression}, _table(), {'d': 'date'}, {})
+        self.assertEqual(text, se.eval_expression(expression, {}, [_table()], value_type=sqlalchemy.Text).value)
+
+    def test_a_collation_is_a_single_name(self):
+        for column in ('table.a', 'table._MajorAccountFlag', 'func.lower(table._MajorAccountFlag)'):
+            self._assert_refused(f'{column}.collate("x || {SUBQUERY}")', 'is not a length, precision, scale or collation')
+            for collation in ('en-ci-as', 'en_US.utf8', 'utf8mb4_bin'):
+                self._assert_accepted(f"{column}.collate('{collation}')")
+
+    def test_a_column_of_any_type_passes(self):
+        for dtype in (name for name, declared in DTYPES.items() if declared.sqlalchemy):
+            with self.subTest(dtype=dtype):
+                table = se.get_table_rep('t', [{'source': 'c', 'dtype': dtype}], 'anlz')
+                se.eval_expression('func.max(table.c)', {}, [table])
+
+    def test_ordinary_types_pass(self):
+        for value_type in (
+            'text', 'sqlalchemy.Text()', 'sqlalchemy.String(50)', "sqlalchemy.String('50')", "sqlalchemy.String(50, 'en-US-x-icu')",
+            "sqlalchemy.String(50, 'en_US.utf8')", "sqlalchemy.String(50, 'de_DE@euro')", "sqlalchemy.String('MAX')",
+            'numeric(10, 2)', 'numeric', 'Float', 'sqlalchemy.Float(53)', 'integer', 'boolean', 'currency', 'uuid', 'json', 'date',
+            'timestamp', 'interval', 'binary', 'sqlalchemy.ARRAY(sqlalchemy.String(10))',
+            "sqlalchemy.String(10).with_variant(sqlalchemy.String(20), 'databend')",
+        ):
+            self._assert_accepted(f"cast(table.a, {value_type})")
+
+    def test_queries_over_the_tables_of_the_step_pass(self):
+        for expression in (
+            "sqlalchemy.select(func.count(func.distinct(table.a))).scalar_subquery()",
+            "sqlalchemy.select(func.count(func.distinct(table.a)).label('n')).subquery().c.n",
+            "sqlalchemy.select(func.max(table.a.table.alias('again').c.a)).scalar_subquery()",
+            "table.a.in_(sqlalchemy.select(table.b).where(table.flag == true))",
+            "sqlalchemy.select(table.a).join(table.a.table.alias('z'), sqlalchemy.true()).scalar_subquery()",
+            "func.sum(table.a).over(partition_by=table.b, order_by=table.a.desc())",
+            "func.date_add(table.a, days=table.b, months=1)",
+            "func.insert(table._MajorAccountFlag, 1, 1, 'x')",
+            "func.array.append(table.a, 1)",
+        ):
+            self._assert_accepted(expression)
+
+    def test_a_query_is_checked_without_being_compiled(self):
+        """The engine is not known yet, and an expression may compile on that one alone."""
+        with mock.patch('sqlalchemy.sql.compiler.SQLCompiler.process', side_effect=AssertionError('compiled')):
+            self._assert_accepted("sqlalchemy.select(func.max(table.a)).join(table.a.table.alias('z'), table.a == 1).scalar_subquery()")
+
+    def test_the_output_of_the_step_passes_whatever_sql_the_step_wrote_in_it(self):
+        for expression in ('result.total > 100', "result.day == '2026-01-01'", 'and_(result.total > 1, func.length(result.day) == 10)'):
+            self._assert_accepted(expression, extra_keys={'result': _output_columns()})
+
+    def test_what_later_tables_are_created_with_is_not_changed(self):
+        def created():
+            return {name: str(sqlalchemy.schema.CreateTable(_table()).compile(dialect=sqlalchemy.dialects.registry.load(name)()))
+                    for name in ('postgresql', 'greenplum', 'starrocks')}
+
+        before, option = created(), f'RANGE (x)) AS {SUBQUERY} --'
+        for owner in ('table.a.table', 'table.a', 'table.a.table.primary_key'):
+            for dialect, argument in (('postgresql', 'partition_by'), ('greenplum', 'distributed_by'), ('starrocks', 'comment')):
+                self._assert_refused(f'[table.a, {owner}.argument_for({dialect!r}, {argument!r}, {option!r})][0]', 'argument_for')
+        self.assertEqual(before, created())
+        with self.assertRaisesRegex(se.SQLExpressionError, 'argument_for'):
+            se._assert_safe_expression("sqlalchemy.select(1).argument_for('starrocks', 'x', 1)", {'table': object()})
+
+    def test_the_tables_of_the_step_are_not_changed(self):
+        for method in ("add_is_dependent_on(table.a.table)", "to_metadata(table.a.table.metadata, 'other')",
+                       "tometadata(table.a.table.metadata, 'other')"):
+            table = _table()
+            with self.subTest(method=method), self.assertRaisesRegex(se.SQLExpressionError, 'is not permitted'):
+                se.eval_expression(f'[table.a, table.a.table.{method}][0]', {}, [table])
+            self.assertEqual([table], list(table.metadata.tables.values()))
+
+    def test_a_frame_may_be_changed_as_no_query_is_behind_it(self):
+        for expression in ('table.a.add(table.b, fill_value=0) > 1', "row['s'].split(',').pop()"):
+            with self.subTest(expression=expression):
+                se._assert_safe_expression(expression, {'table': object(), 'row': {}})
+                for context in (None, se.get_safe_dict([_table()])):
+                    with self.assertRaisesRegex(se.SQLExpressionError, 'is not permitted'):
+                        se._assert_safe_expression(expression, context)
+
+    def test_a_column_named_like_a_method_that_changes_things_passes(self):
+        names = ('append', 'insert', 'pop', 'sort', 'reverse')
+        table = sqlalchemy.Table('t', sqlalchemy.MetaData(), *(sqlalchemy.Column(name, sqlalchemy.INTEGER) for name in names))
+        for name in names:
+            with self.subTest(name=name):
+                self.assertIs(table.c[name], se.eval_expression(f'table.{name}', {}, [table]))
+
+
+class TestImportSettings(unittest.TestCase):
+    """The settings of an import are values in the expression built from them, and not code in it."""
+
+    def _import_sql(self, **settings):
+        query = se.import_data_query(
+            'project', 'target', [{'source': 'c', 'dtype': 'text'}], [{'source': 'c', 'target': 'c', 'dtype': 'date'}],
+            temp_table_id='temp', config={'project_schema': 'anlz'}, **settings)
+        compiled = query.compile()
+        return str(compiled), compiled.params
+
+    def test_a_setting_cannot_add_to_the_expression(self):
+        for settings in (
+            {'date_format': "YYYY', False) + func.vault() + func.import_col(table.c, 'date', '"},
+            {'trailing_negatives': "False) + func.vault() + func.import_col(table.c, 'date', '', False"},
+        ):
+            with self.subTest(settings=settings):
+                self.assertNotIn('vault', self._import_sql(**settings)[0])
+
+    def test_trailing_negatives_may_be_given_as_text(self):
+        for given, meant in (('false', False), ('False', False), (None, False), ('true', True), (1, True)):
+            with self.subTest(given=given):
+                self.assertEqual(self._import_sql(trailing_negatives=meant), self._import_sql(trailing_negatives=given))
+
+    def test_no_date_format_is_an_empty_one(self):
+        self.assertEqual(str(self._import_sql(date_format='')), str(self._import_sql(date_format=None)))
+
+    def test_a_date_format_with_a_quote_is_read_as_written(self):
+        self.assertIn("DD 'of' MM", str(self._import_sql(date_format="DD 'of' MM")))
+
+
 class TestSeveralValues(unittest.TestCase):
     """An expression that is, or passes, a tuple or list where SQL takes a single value is refused by name."""
 
@@ -723,6 +1066,8 @@ class TestSeveralValues(unittest.TestCase):
             "func.coalesce(get_column(table, 'a'), ('EU', 'US'))",
             "case((get_column(table, 'a') == 1, ('EU', 'US')), else_='x')",
             "get_column(table, 'a').like(('EU', 'US'))",
+            "func.date_add(get_column(table, 'a'), days=func.foo((1, 2)))",
+            "func.date_add(get_column(table, 'a'), days=func.foo((1, 2)).comparator)",
         ):
             with self.subTest(expression=expression):
                 self.assertIn('Check the brackets and commas', self._refusal(expression))

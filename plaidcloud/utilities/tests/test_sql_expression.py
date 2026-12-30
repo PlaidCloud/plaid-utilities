@@ -829,6 +829,25 @@ class TestGetFromClause(TestSQLExpression):
             'SELECT CAST(5 AS TEXT) AS "TargetColumn"',
         )
 
+    def test_sql_in_a_constant_is_text_or_is_refused(self):
+        def written_out(value):
+            dialect = sqlalchemy.dialects.registry.load('starrocks')()
+            return str(sqlalchemy.select(value).compile(dialect=dialect, compile_kwargs={'literal_binds': True}))
+
+        def column(dtype, constant):
+            return {'constant': constant, 'target': 'TargetColumn', 'source': 'TargetColumn', 'dtype': dtype}
+
+        date = column('date', "1') || (SELECT 1) || ('")
+        self.assertIn("'1'') || (SELECT 1) || ('", written_out(se.get_from_clause([self.table], date, self.source_column_configs)))
+        with self.assertRaisesRegex(se.SQLExpressionError, "constant for column 'TargetColumn' .* may not contain a quote"):
+            se.get_update_value(date, self.table, {'TargetColumn': 'date'}, {})
+        for constant in ('1 || (SELECT 1)', '{amount}'):
+            number, variables = column('numeric', constant), {'amount': '(SELECT 1)'}
+            for value in (se.get_from_clause([self.table], number, self.source_column_configs, variables=variables),
+                          se.get_update_value(number, self.table, {'TargetColumn': 'numeric'}, variables)[1]):
+                with self.subTest(constant=constant, value=str(value)), self.assertRaises(sqlalchemy.exc.CompileError):
+                    written_out(value)
+
     def test_boolean_constant(self):
         self.assertEquivalent(
             se.get_from_clause(
@@ -2854,6 +2873,14 @@ class TestApplyRules(TestSQLExpression):
             self.apply(df_rules)
         self.assertIn('R0002', str(raised.exception))
         self.assertIn('and_()', str(raised.exception))
+
+    def test_a_condition_may_read_an_alias_of_the_source(self):
+        """An alias of a CTE is a CTE itself, of the query that reads the table the rules may not name."""
+        highest = "sqlalchemy.select(func.max(table.amount.table.alias('o').c.amount)).scalar_subquery()"
+        for include_once in (True, False):
+            with self.subTest(include_once=include_once):
+                _, query = self.apply(self.rules(f'table.amount == {highest}'), include_once=include_once)
+                self.assertIn('FROM source AS o', str(query))
 
     def test_empty_predicate_raises_without_include_once(self):
         """The silent half: `.where(and_())` compiles away rather than failing."""
