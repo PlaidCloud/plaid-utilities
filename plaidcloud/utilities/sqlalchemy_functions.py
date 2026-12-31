@@ -464,6 +464,14 @@ def compile_import_cast(element, compiler, **kw):
         datetime_format = python_to_postgres_date_format(datetime_format)
     trailing_negs = trailing_negs.value
 
+    if dtype in ('date', 'timestamp') and compiler.dialect.name == 'databricks' and (datetime_format or '').startswith('YYYY-MM-DD'):
+        # A year-month-day format: a cell the format rejects but that is plain ISO (a date alone, say) reads as ISO.
+        # Other field orders are left to their own format, which has to stay NULL for what it rejects.
+        cell = compiler.process(func.trim(func.cast(col, sqlalchemy.Text)), **kw)
+        iso = (f"CASE WHEN {cell} RLIKE '^[0-9]{{4}}-[0-9]{{1,2}}-[0-9]{{1,2}}([T ][0-9]{{1,2}}:[0-9]{{1,2}}:[0-9]{{1,2}}([.][0-9]{{1,6}})?)?$' "
+               f"THEN {compiler.process(func.to_timestamp(col), **kw)} END")
+        moment = f"coalesce({compiler.process(func.to_timestamp(col, datetime_format), **kw)}, {iso})"
+        return f'CAST({moment} AS DATE)' if dtype == 'date' else moment
     if dtype == 'date':
         return compiler.process(func.to_date(col, datetime_format), **kw)
     elif dtype == 'timestamp':
@@ -1515,7 +1523,7 @@ def compile_safe_to_date_databend(element, compiler, **kw):
     if len(args):
         date_format = args[0].value
         if date_format and '%' not in date_format:
-            date_format = date_format_from_datetime_format(date_format)
+            date_format = date_format_from_datetime_format(date_format.removesuffix('.US'))  # the client's fraction is time, like the seconds before it
             date_format = postgres_to_python_date_format(date_format)
         return f"to_date(to_timestamp({compiler.process(func.nullif(func.trim(func.cast(text, sqlalchemy.Text)), ''), **kw)}, {compiler.process(func.cast(date_format, sqlalchemy.Text))}))"
 
@@ -1529,7 +1537,7 @@ def compile_safe_to_date_duckdb(element, compiler, **kw):
     if len(args):
         date_format = args[0].value
         if date_format and '%' not in date_format:
-            date_format = date_format_from_datetime_format(date_format)
+            date_format = date_format_from_datetime_format(date_format.removesuffix('.US'))  # the client's fraction is time, like the seconds before it
             date_format = postgres_to_python_date_format(date_format)
         return f"CAST(strptime({cleaned}, {compiler.process(func.cast(date_format, sqlalchemy.Text))}) AS DATE)"
 
@@ -1543,7 +1551,7 @@ def compile_safe_to_date_starrocks(element, compiler, **kw):
         if date_format:
             if '%' in date_format:
                 date_format = python_to_postgres_date_format(date_format)
-            date_format = date_format_from_datetime_format(date_format)
+            date_format = date_format_from_datetime_format(date_format.removesuffix('.US'))  # the client's fraction is time, like the seconds before it
             date_format = postgres_to_starrocks_date_format(date_format)
         return f"str2date({compiler.process(func.nullif(func.trim(func.cast(text, sqlalchemy.Text)), ''), **kw)}, {compiler.process(func.cast(date_format, sqlalchemy.Text))})"
 
@@ -4027,6 +4035,10 @@ def _java_pattern(text, tokens):
     literal = []
     index = 0
     while index < len(text):
+        if text[index] == '"' and (end := text.find('"', index + 1)) != -1:
+            literal.append(text[index + 1:end])  # a quoted run is literal text, as in Postgres
+            index = end + 1
+            continue
         for token in ordered:
             if text.startswith(token, index):
                 out.append(_java_literal(''.join(literal)))

@@ -1,10 +1,13 @@
 # coding=utf-8
 """Tests for plaidcloud.utilities.query."""
+import base64
 import csv
+import io
 import os
 import tempfile
 import unittest
 import uuid
+import zipfile
 from unittest.mock import ANY, MagicMock, mock_open, patch
 
 import numpy as np
@@ -1383,17 +1386,18 @@ class TestBulkInsertDataframe(unittest.TestCase):
         """If create_data_load returns falsy, the loader should fall back to
         the legacy CSV path: write one or more chunks and post each via
         ``_load_csv``."""
-        df = pd.DataFrame({'a': [1.0], 'b': ['x']})
         self.rpc.analyze.table.create_data_load.return_value = None
-        # The current production CSV path calls to_csv with conflicting
-        # quote/escape characters, which newer pandas refuses. We patch
-        # DataFrame.to_csv to focus this test on the orchestration: the
-        # fallback dispatches to _load_csv with the expected metadata.
-        with patch.object(self.conn, '_load_csv', return_value=None) as lc, \
-             patch.object(pd.DataFrame, 'to_csv', return_value=None):
+        df = pd.DataFrame({'a': [1.0], 'b': ['x"y'], 'ts': pd.to_datetime(['2026-01-02 03:04:05.123456'])})
+        with patch.object(self.conn, '_load_csv', return_value=None) as lc:
             self.conn.bulk_insert_dataframe(self.tbl, df)
         lc.assert_called_once()
         kwargs = lc.call_args.kwargs
         self.assertEqual(kwargs['project_id'], self.conn._project_id)
         self.assertEqual(kwargs['table_id'], self.tbl.id)
         self.assertFalse(kwargs['append'])
+        self.assertEqual((kwargs['quote'], kwargs['escape']), ('"', '"'))
+        self.assertEqual(kwargs['date_format'], 'YYYY-MM-DD"T"HH24:MI:SS.US')
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(kwargs['csv_data']))) as z:
+            text = z.read(z.namelist()[0]).decode('utf-8')
+        self.assertIn('2026-01-02T03:04:05.123456', text)
+        self.assertIn('"x""y"', text)

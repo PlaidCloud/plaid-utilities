@@ -659,13 +659,8 @@ class Connection:
                         sep='\t',
                         encoding='UTF-8',
                         quoting=csv.QUOTE_MINIMAL,
-                        # TODO: escapechar == quotechar ('"') raises ValueError on
-                        # pandas >=2 (same bug fixed in frame_manager's *_to_csv).
-                        # Deferred: audit this path's _load_csv escape convention
-                        # before changing, since it's a broad export path.
-                        escapechar='"',
                         compression='zip',
-                        date_format='%Y-%m-%dT%H:%M:%S', # This needs to match format passed in _load_csv below
+                        date_format='%Y-%m-%dT%H:%M:%S.%f', # This needs to match format passed in _load_csv below
                     )
                     csv_file.seek(0)
                     self._load_csv(
@@ -678,7 +673,7 @@ class Connection:
                         null_as='NaN',
                         quote='"',
                         escape='"',
-                        date_format='YYYY-MM-DD"T"HH24:MI:SS',
+                        date_format='YYYY-MM-DD"T"HH24:MI:SS.US',
                         append=append or row > 0,
                         compressed=True,
                     )

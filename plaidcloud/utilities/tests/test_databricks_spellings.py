@@ -133,3 +133,53 @@ def test_a_specifier_with_no_spelling_refuses_naming_it(specifier):
 def test_float_is_the_64_bit_double():
     sql = str(sqlalchemy.cast(column('x'), sqlalchemy.Float).compile(dialect=DatabricksDialect()))
     assert sql == 'try_cast(x AS DOUBLE)'
+
+
+@pytest.mark.parametrize('postgres_format, java_pattern', [
+    ('YYYY-MM-DD"T"HH24:MI:SS.US', "yyyy-M-d'T'H:m:s.SSSSSS"),
+    ('YYYY-MM-DD"T"HH24:MI:SS', "yyyy-M-d'T'H:m:s"),
+    ('YYYY"', "yyyy'\"'"),
+    ('YYYY/MM/DD', 'yyyy/M/d'),
+])
+def test_a_quoted_run_in_a_parse_format_is_literal_text_and_an_unbalanced_quote_is_as_before(postgres_format, java_pattern):
+    sql = databricks(f"func.to_timestamp(get_column(table, 'S'), {postgres_format!r})")
+    assert sql == f"try_to_timestamp(nullif(trim(CAST(sc.t.`S` AS STRING)), ''), '{java_pattern.replace(chr(39), chr(92) + chr(39))}')"
+
+
+def test_a_quoted_run_in_to_char_is_literal_text_not_printed_quotes():
+    sql = databricks("func.to_char(get_column(table, 'D'), 'YYYY\"T\"')")
+    assert sql == "date_format(sc.t.`D`, 'yyyy\\'T\\'')"
+
+
+def compiled_import_cast(dtype, datetime_format):
+    return str(sf.import_cast(column('x'), dtype, datetime_format, False).compile(
+        dialect=DatabricksDialect(), compile_kwargs={'literal_binds': True}))
+
+
+ISO_ARM = (
+    "CASE WHEN trim(try_cast(try_cast(x AS STRING) AS STRING)) RLIKE "
+    "'^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}([T ][0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}([.][0-9]{1,6})?)?$' "
+    "THEN try_to_timestamp(nullif(trim(CAST(x AS STRING)), '')) END"
+)
+PARSE_ARM = "try_to_timestamp(nullif(trim(CAST(x AS STRING)), ''), 'yyyy-M-d\\'T\\'H:m:s.SSSSSS')"
+
+
+def test_a_year_first_timestamp_import_falls_back_to_an_iso_cell():
+    assert compiled_import_cast('timestamp', 'YYYY-MM-DD"T"HH24:MI:SS.US') == f'coalesce({PARSE_ARM}, {ISO_ARM})'
+
+
+def test_a_year_first_date_import_falls_back_to_an_iso_cell_and_takes_its_date():
+    assert compiled_import_cast('date', 'YYYY-MM-DD"T"HH24:MI:SS.US') == f'CAST(coalesce({PARSE_ARM}, {ISO_ARM}) AS DATE)'
+
+
+@pytest.mark.parametrize('datetime_format', ['DD/MM/YYYY', 'YYYY-DD-MM'])
+def test_other_field_orders_keep_their_own_format_only(datetime_format):
+    assert 'RLIKE' not in compiled_import_cast('timestamp', datetime_format)
+
+
+@pytest.mark.parametrize('dialect_name', ['starrocks', 'databend'])
+def test_a_date_column_reads_the_date_part_of_the_client_timestamp_format(dialect_name):
+    from sqlalchemy.engine.default import DefaultDialect
+    dialect = type('D', (DefaultDialect,), {'name': dialect_name})()
+    compiled = sf.safe_to_date(column('x'), 'YYYY-MM-DD"T"HH24:MI:SS.US').compile(dialect=dialect)
+    assert '%Y-%m-%d' in compiled.params.values()
