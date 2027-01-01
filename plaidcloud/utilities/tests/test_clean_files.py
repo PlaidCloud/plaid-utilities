@@ -1,5 +1,6 @@
 # coding=utf-8
 
+from io import BytesIO, StringIO
 import unittest
 import pytest
 import tempfile
@@ -15,6 +16,22 @@ __credits__ = ["Pat Buxton"]
 __license__ = "Apache 2.0"
 __maintainer__ = "Pat Buxton"
 __email__ = "patrick.buxton@tartansolutions.com"
+
+
+@pytest.mark.parametrize("source", [StringIO, BytesIO])
+def test_normalize_line_preserves_stream_type(source):
+    text = 'item,city\r\n1,"Zürich"\r\n'
+    expected = 'item,city\r\n1,"Zurich"\r\n'
+    output = source()
+    clean_files.normalize_line(source(text if source is StringIO else text.encode()), output)
+    assert output.getvalue() == (expected if source is StringIO else expected.encode())
+
+
+def test_normalize_line_propagates_write_errors():
+    output = StringIO()
+    output.close()
+    with pytest.raises(ValueError, match="closed file"):
+        clean_files.normalize_line(StringIO("hello"), output)
 
 
 class TestShouldClean(unittest.TestCase):

@@ -130,15 +130,19 @@ def normalize_line(old, new):
         old (:obj:`file`): The file object to normalize
         new (:obj:`file`): The file to write out to"""
 
-    # purge all non-ascii characters.
-    # This is the most pain-alleviating piece of code Mike has ever written:
     for line in old:
-        line = line.replace('\n"', '"')
-        try:
-            new.write(unicodedata.normalize('NFKD', line.decode('utf8')).encode('ascii', 'ignore').replace('\n"\n', '"\n'))
-        except:
-            encoding = chardet.detect(line)['encoding']
-            new.write(unicodedata.normalize('NFKD', line.decode(encoding)).encode('ascii', 'ignore').replace('\n"\n', '"\n'))
+        binary = isinstance(line, bytes)
+        if binary:
+            try:
+                line = line.decode('utf-8')
+            except UnicodeDecodeError:
+                encoding = chardet.detect(line)['encoding']
+                if not encoding:
+                    raise
+                line = line.decode(encoding)
+        text = unicodedata.normalize('NFKD', line.replace('\n"', '"'))
+        ascii_line = text.encode('ascii', 'ignore')
+        new.write(ascii_line if binary else ascii_line.decode('ascii'))
 
 
 def normalize_files_at_paths(model_period, conf_d=conf):
